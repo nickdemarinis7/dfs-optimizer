@@ -10,6 +10,11 @@ import streamlit as st
 from dfs_optimizer.data_sources.cfb import download_cfb_player_stats
 from dfs_optimizer.data_sources.cfb_depth_charts import fetch_cfb_depth_charts
 from dfs_optimizer.data_sources.cfb_odds import fetch_cfb_consensus_lines
+from dfs_optimizer.data_sources.cfb_game_context import fetch_cfb_game_context
+from dfs_optimizer.data_sources.nfl_news import (
+    fetch_cfb_news_candidates,
+    nfl_news_snapshot,
+)
 from dfs_optimizer.app_ui import (
     action_guide,
     apply_platform_theme,
@@ -55,9 +60,11 @@ from dfs_optimizer.services.player_context import (
 )
 from dfs_optimizer.services.role_adjustments import apply_current_role_adjustments
 from dfs_optimizer.services.weekly_context import (
+    apply_inferred_news_signals_to_player_context,
     apply_live_weather,
     append_weekly_snapshot_history,
     build_weekly_context,
+    infer_high_confidence_news_signals,
     weekly_context_snapshot,
 )
 from dfs_optimizer.services.cfb_projections import (
@@ -70,6 +77,10 @@ from dfs_optimizer.services.cfb_projections import (
     infer_cfb_season,
     infer_cfb_week,
     infer_cfb_team_names_from_file,
+)
+from dfs_optimizer.services.cfb_weekly_context import (
+    apply_cfb_weekly_context,
+    cfb_weekly_context_snapshot,
 )
 from dfs_optimizer.services.slates import infer_slate_period, load_uploaded_salary_file
 
@@ -123,6 +134,30 @@ def _current_cfb_depth_charts(
     # instances from an older parser can otherwise survive a hot reload.
     del cache_version
     return fetch_cfb_depth_charts(team_names)
+
+
+@st.cache_data(ttl=30 * 60, max_entries=8, show_spinner=False)
+def _current_cfb_game_context(slate):
+    return fetch_cfb_game_context(slate)
+
+
+@st.cache_data(ttl=15 * 60, max_entries=8, show_spinner=False)
+def _current_cfb_news(slate, team_names: tuple[tuple[str, str], ...]):
+    return fetch_cfb_news_candidates(slate, dict(team_names))
+
+
+def _apply_cfb_news_context(slate, team_names, contexts):
+    candidates = _current_cfb_news(slate, tuple(sorted(team_names.items())))
+    signals = infer_high_confidence_news_signals(candidates)
+    updated = apply_inferred_news_signals_to_player_context(
+        slate, tuple(contexts), signals
+    )
+    st.session_state["cfb_news_candidates"] = candidates
+    st.session_state["cfb_news_role_signals"] = signals
+    st.session_state["cfb_news_snapshot"] = nfl_news_snapshot(candidates)
+    st.session_state["cfb_news_checked_at"] = datetime.now(timezone.utc)
+    st.session_state["cfb_news_error"] = None
+    return updated
 
 
 def _odds_api_key() -> str:
@@ -376,6 +411,20 @@ if slate.sport == Sport.CFB:
                     st.session_state["player_context_source"] = None
                     st.session_state["player_context_attempted"] = True
                     st.session_state["cfb_player_context_key"] = cfb_context_key
+                status.write("Checking current college team news")
+                try:
+                    st.session_state["player_context"] = _apply_cfb_news_context(
+                        slate,
+                        team_names,
+                        tuple(st.session_state.get("player_context", ())),
+                    )
+                except (OSError, ValueError):
+                    st.session_state["cfb_news_candidates"] = ()
+                    st.session_state["cfb_news_role_signals"] = ()
+                    st.session_state["cfb_news_error"] = (
+                        "Current college team news was unavailable; depth and "
+                        "historical role safeguards remain active."
+                    )
                 automatic_warning = None
                 lines_name = lines_upload.name if lines_upload else None
                 if not lines_content and odds_api_key:
@@ -410,6 +459,28 @@ if slate.sport == Sport.CFB:
                     st.session_state["cfb_game_environments"] = {}
                     st.session_state["cfb_lines_hash"] = None
                     st.session_state["cfb_lines_name"] = None
+                status.write("Checking kickoff weather")
+                try:
+                    cfb_weekly_context = _current_cfb_game_context(slate)
+                    projections, cfb_weekly_adjustments = apply_cfb_weekly_context(
+                        slate, projections, cfb_weekly_context
+                    )
+                    st.session_state["cfb_weekly_context"] = cfb_weekly_context
+                    st.session_state["cfb_weekly_adjustments"] = cfb_weekly_adjustments
+                    st.session_state["cfb_weekly_context_snapshot"] = (
+                        cfb_weekly_context_snapshot(
+                            cfb_weekly_context, cfb_weekly_adjustments
+                        )
+                    )
+                    st.session_state["cfb_weekly_context_error"] = None
+                except (OSError, ValueError):
+                    st.session_state["cfb_weekly_context"] = ()
+                    st.session_state["cfb_weekly_adjustments"] = ()
+                    st.session_state.pop("cfb_weekly_context_snapshot", None)
+                    st.session_state["cfb_weekly_context_error"] = (
+                        "Current college weather was unavailable; no weather "
+                        "adjustment was applied."
+                    )
                 st.session_state["cfb_odds_warning"] = automatic_warning
                 status.update(
                     label="College projections ready",
@@ -495,6 +566,19 @@ if slate.sport == Sport.CFB:
                 st.session_state["player_context"] = ()
                 st.session_state["player_context_source"] = None
                 st.session_state["player_context_attempted"] = True
+            try:
+                st.session_state["player_context"] = _apply_cfb_news_context(
+                    slate,
+                    team_names,
+                    tuple(st.session_state.get("player_context", ())),
+                )
+            except (OSError, ValueError):
+                st.session_state["cfb_news_candidates"] = ()
+                st.session_state["cfb_news_role_signals"] = ()
+                st.session_state["cfb_news_error"] = (
+                    "Current college team news was unavailable; depth and "
+                    "historical role safeguards remain active."
+                )
             environments = {}
             fallback_lines = lines_content
             fallback_lines_name = lines_upload.name if lines_upload else None
@@ -526,6 +610,27 @@ if slate.sport == Sport.CFB:
                 except ValueError as exc:
                     st.error(f"Could not apply the game lines: {exc}")
                     st.stop()
+            try:
+                cfb_weekly_context = _current_cfb_game_context(slate)
+                fallback, cfb_weekly_adjustments = apply_cfb_weekly_context(
+                    slate, fallback, cfb_weekly_context
+                )
+                st.session_state["cfb_weekly_context"] = cfb_weekly_context
+                st.session_state["cfb_weekly_adjustments"] = cfb_weekly_adjustments
+                st.session_state["cfb_weekly_context_snapshot"] = (
+                    cfb_weekly_context_snapshot(
+                        cfb_weekly_context, cfb_weekly_adjustments
+                    )
+                )
+                st.session_state["cfb_weekly_context_error"] = None
+            except (OSError, ValueError):
+                st.session_state["cfb_weekly_context"] = ()
+                st.session_state["cfb_weekly_adjustments"] = ()
+                st.session_state.pop("cfb_weekly_context_snapshot", None)
+                st.session_state["cfb_weekly_context_error"] = (
+                    "Current college weather was unavailable; no weather "
+                    "adjustment was applied."
+                )
             fallback_key = (
                 "cfb-platform-average-v5", hash(slate), target_week, lines_hash
             )
@@ -606,15 +711,12 @@ else:
             week = int(controls[1].number_input("Week", 1, 22, week))
             paths = historical_data_paths(season, cache_dir)
             data_is_stale = paths.age_hours is None or paths.age_hours > 12
-            refresh = st.toggle(
-                "Refresh historical data", value=bool(paths.missing) or data_is_stale,
-                help=(
-                    "Downloads the newest completed-game history before projections are built. "
-                    "This defaults on when the local data is more than 12 hours old."
-                ),
-            )
+            refresh = bool(paths.missing) or data_is_stale
             if paths.age_hours is not None:
-                st.caption(f"Historical files updated {paths.age_hours:.1f} hours ago")
+                st.caption(
+                    f"Historical files updated {paths.age_hours:.1f} hours ago"
+                    + (" · newest data will load automatically" if refresh else "")
+                )
             coverage = historical_data_coverage(paths, season)
             if coverage.stats_week is not None or coverage.snap_week is not None:
                 st.caption(

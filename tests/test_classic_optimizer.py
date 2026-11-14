@@ -21,7 +21,10 @@ from dfs_optimizer.optimization import (
     generate_classic_lineups,
     optimize_classic_lineup,
 )
-from dfs_optimizer.optimization.classic import _stack_combinations
+from dfs_optimizer.optimization.classic import (
+    _secondary_role_lineup_allowed,
+    _stack_combinations,
+)
 
 
 def player(
@@ -76,6 +79,13 @@ def make_slate(platform: Platform) -> tuple[Slate, ProjectionMatchResult]:
 
 
 class ClassicOptimizerTests(unittest.TestCase):
+    def test_secondary_role_cluster_requires_elite_simulated_upside(self) -> None:
+        self.assertFalse(_secondary_role_lineup_allowed(2, 170.6, 181.0, 1, .95))
+        self.assertTrue(_secondary_role_lineup_allowed(2, 172.0, 181.0, 1, .95))
+
+    def test_single_secondary_role_player_never_needs_exception(self) -> None:
+        self.assertTrue(_secondary_role_lineup_allowed(1, 140.0, 181.0, 1, .95))
+
     def test_can_require_two_quarterbacks_for_cfb_superflex(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
         slate = replace(slate, sport=Sport.CFB)
@@ -107,6 +117,22 @@ class ClassicOptimizerTests(unittest.TestCase):
             lineups[1].projected_points,
             lineups[0].projected_points * .95,
         )
+
+    def test_two_lineup_portfolio_can_share_core_at_full_exposure(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+
+        lineups = generate_classic_lineups(
+            slate,
+            matches,
+            count=2,
+            minimum_unique_players=3,
+            maximum_player_exposure=1.0,
+        )
+
+        first = {entry.player.platform_id for entry in lineups[0].entries}
+        second = {entry.player.platform_id for entry in lineups[1].entries}
+        self.assertGreater(len(first & second), 0)
+        self.assertGreaterEqual(len(first - second), 3)
 
     def test_scales_player_specific_exposure_cap_with_portfolio_size(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
@@ -296,6 +322,7 @@ class ClassicOptimizerTests(unittest.TestCase):
         self.assertGreaterEqual(candidate_diagnostics["candidate_count"], 3)
         self.assertGreater(candidate_diagnostics["player_coverage"], 0)
         self.assertGreaterEqual(candidate_diagnostics["quarterbacks_considered"], 1)
+        self.assertIn("projection_floor_relaxed", candidate_diagnostics)
         self.assertEqual(
             len({
                 entry.player.platform_id
@@ -308,6 +335,33 @@ class ClassicOptimizerTests(unittest.TestCase):
         for left_index, left in enumerate(player_sets):
             for right in player_sets[left_index + 1:]:
                 self.assertGreaterEqual(len(left - right), 3)
+
+        strict_diagnostics = {}
+        strict = generate_classic_3max_portfolio(
+            slate,
+            matches,
+            ClassicOptimizationSettings(),
+            candidate_count=8,
+            minimum_projection_ratio=0,
+            candidate_diagnostics=strict_diagnostics,
+        )
+        self.assertFalse(strict_diagnostics["projection_floor_relaxed"])
+        self.assertTrue(all(
+            lineup.projected_points >= strict_diagnostics["projection_floor"]
+            for lineup in strict
+        ))
+
+        fallback_diagnostics = {}
+        fallback = generate_classic_3max_portfolio(
+            slate,
+            matches,
+            ClassicOptimizationSettings(),
+            candidate_count=8,
+            minimum_projection_ratio=1.0,
+            candidate_diagnostics=fallback_diagnostics,
+        )
+        self.assertEqual(len(fallback), 3)
+        self.assertTrue(fallback_diagnostics["projection_floor_relaxed"])
 
     def test_three_max_keeps_bring_back_for_balanced_entries_only(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
@@ -375,6 +429,34 @@ class ClassicOptimizerTests(unittest.TestCase):
                 }
                 for entry in lineup.entries
             ))
+
+        mixed_portfolio = generate_classic_3max_portfolio(
+            slate, matches,
+            ClassicOptimizationSettings(
+                qb_stack_size=1,
+                unique_primary_stacks=True,
+                minimum_portfolio_bring_backs=1,
+                avoid_dst_opponents=False,
+            ),
+            minimum_unique_players=1,
+            maximum_player_appearances=3,
+            maximum_dst_appearances=3,
+            candidate_count=8,
+        )
+        self.assertTrue(any(
+            any(
+                entry.player.team == quarterback.opponent
+                and entry.player.primary_position in {
+                    Position.RB, Position.WR, Position.TE
+                }
+                for entry in lineup.entries
+            )
+            for lineup in mixed_portfolio
+            for quarterback in [next(
+                entry.player for entry in lineup.entries
+                if entry.player.primary_position == Position.QB
+            )]
+        ))
 
     def test_builds_optimal_draftkings_lineup(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
@@ -676,6 +758,37 @@ class ClassicOptimizerTests(unittest.TestCase):
 
         self.assertEqual(len(lineups), 2)
         self.assertFalse(set(_stack_combinations(lineups[0])) & set(_stack_combinations(lineups[1])))
+
+    def test_prevents_repeated_primary_stack_without_bring_back(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        slate = replace(
+            slate,
+            players=tuple(
+                replace(
+                    player,
+                    opponent="ZZZ",
+                )
+                for player in slate.players
+            ),
+        )
+
+        lineups = generate_classic_lineups(
+            slate,
+            matches,
+            count=2,
+            settings=ClassicOptimizationSettings(
+                qb_stack_size=1,
+                unique_primary_stacks=True,
+                avoid_dst_opponents=False,
+            ),
+        )
+
+        self.assertEqual(len(lineups), 2)
+        first = {combination[:2] for combination in _stack_combinations(lineups[0])}
+        second = {combination[:2] for combination in _stack_combinations(lineups[1])}
+        self.assertTrue(first)
+        self.assertTrue(second)
+        self.assertFalse(first & second)
 
     def test_can_optimize_for_ceiling_instead_of_median(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)

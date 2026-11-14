@@ -96,6 +96,34 @@ class NFLPropTests(unittest.TestCase):
         self.assertEqual(adjusted[0].projected_points, 8)
         self.assertEqual(audit, ())
 
+    def test_showdown_prop_pair_strengthens_role_and_upper_tail(self) -> None:
+        player = Player("1", "Role Back", Position.RB, (Position.RB,),
+                        5000, "BAL", "JAX", "BAL@JAX")
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, (player,), "test"
+        )
+        projection = Projection(
+            player.name, player.team, 8, platform_id="1", ceiling=12, p90=10,
+            bust_probability=.35, opportunity_stability=.4,
+        )
+        props = parse_nfl_prop_consensus({"bookmakers": [{"markets": [
+            {"key": "player_receptions", "outcomes": [
+                {"name": "Over", "description": player.name, "point": 2.5},
+            ]},
+            {"key": "player_rush_reception_yds", "outcomes": [
+                {"name": "Over", "description": player.name, "point": 35},
+            ]},
+        ]}]}, "event")
+
+        adjusted, _, _ = apply_nfl_prop_projection_signals(
+            slate, (projection,), props
+        )
+
+        self.assertEqual(adjusted[0].projected_points, 8)
+        self.assertGreater(adjusted[0].ceiling, projection.ceiling)
+        self.assertGreaterEqual(adjusted[0].opportunity_stability, .70)
+        self.assertLess(adjusted[0].bust_probability, projection.bust_probability)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,6 +132,33 @@ class CFBProjectionTests(unittest.TestCase):
         self.assertGreater(quarterback.projected_points, 10)
         self.assertGreater(quarterback.ceiling, quarterback.projected_points)
 
+    def test_qb_incompletions_count_toward_opportunity_and_decline_risk(self) -> None:
+        headers = (
+            "game_id,season,week,team,opponent,completion_player,completion_yds,"
+            "rush_player,rush_yds,reception_player,reception_yds,target_player,"
+            "interception_thrown_player,interception_thrown_stat,touchdown_player,"
+            "incompletion_player\n"
+        )
+        rows = (
+            "1,2026,1,Alpha,Beta,Example Quarterback,300,,,,,,,,,Example Quarterback\n"
+            "1,2026,1,Alpha,Beta,Example Quarterback,100,,,,,,,,,Example Quarterback\n"
+            "2,2026,2,Alpha,Gamma,Example Quarterback,250,,,,,,,,,Example Quarterback\n"
+            "2,2026,2,Alpha,Gamma,Example Quarterback,100,,,,,,,,,Example Quarterback\n"
+            "3,2026,3,Alpha,Delta,Example Quarterback,20,,,,,,,,,\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "stats.csv"
+            source.write_text(headers + rows, encoding="utf-8")
+            projections = build_cfb_projections_from_file(self.slate, source, 4)
+
+        quarterback = next(
+            item for item in projections if item.platform_id == "qb"
+        )
+        self.assertGreaterEqual(quarterback.bust_probability, .40)
+        self.assertLessEqual(
+            quarterback.floor, quarterback.projected_points * .50
+        )
+
     def test_restores_only_explicitly_verified_new_starter(self) -> None:
         from dfs_optimizer.services.player_context import PlayerContext
 
@@ -285,6 +312,41 @@ class CFBProjectionTests(unittest.TestCase):
         projection = next(item for item in projections if item.platform_id == "rb")
         self.assertGreaterEqual(projection.bust_probability or 0, .55)
         self.assertLessEqual(projection.p25 or 99, projection.projected_points * .35)
+
+    def test_recent_team_opportunity_share_decline_reduces_projection(self) -> None:
+        player = Player(
+            "rb-share", "Share Runner", Position.RB,
+            (Position.RB, Position.FLEX, Position.SUPER_FLEX), 5000,
+            "AAA", "BBB", "AAA@BBB 10/10/2026 12:00PM ET",
+            platform_average=10,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,),
+            "DKSalaries-2026.csv", Sport.CFB,
+        )
+        headers = (
+            "game_id,season,week,team,opponent,completion_player,completion_yds,"
+            "rush_player,rush_yds,reception_player,reception_yds,target_player,"
+            "interception_thrown_player,interception_thrown_stat,touchdown_player\n"
+        )
+        player_rows = "".join(
+            f"{week},2026,{week},Alpha,Beta,,,Share Runner,50,,,,,,\n"
+            for week in range(1, 5)
+        )
+        teammate_rows = "".join(
+            f"{week},2026,{week},Alpha,Beta,,,Other Runner,4,,,,,,\n"
+            for week in (3, 4) for _ in range(9)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "stats.csv"
+            source.write_text(headers + player_rows, encoding="utf-8")
+            stable = build_cfb_projections_from_file(slate, source, 5)[0]
+            source.write_text(
+                headers + player_rows + teammate_rows, encoding="utf-8"
+            )
+            declining = build_cfb_projections_from_file(slate, source, 5)[0]
+
+        self.assertLess(declining.projected_points, stable.projected_points)
 
     def test_game_lines_apply_capped_implied_total_adjustments(self) -> None:
         slate = Slate(

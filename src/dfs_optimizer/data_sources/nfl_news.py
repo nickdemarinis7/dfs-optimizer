@@ -24,6 +24,7 @@ class NFLNewsCandidate:
     published_at: str | None
     matched_players: tuple[str, ...]
     topics: tuple[str, ...]
+    trusted_source: bool = False
 
 
 def fetch_nfl_news_candidates(
@@ -104,6 +105,96 @@ def fetch_nfl_news_candidates(
             ))
             seen.add(url)
     return tuple(sorted(candidates, key=lambda item: item.published_at or "", reverse=True))
+
+
+def fetch_cfb_news_candidates(
+    slate: Slate,
+    team_names: dict[str, str],
+    *,
+    days: int = 7,
+    timeout: float = 6,
+) -> tuple[NFLNewsCandidate, ...]:
+    """Collect CFB player headlines with conservative school-source trust."""
+    del days  # Google News freshness is expressed in the query itself.
+
+    def fetch(team: str, school: str):
+        query = quote_plus(
+            f'"{school}" football (injury OR starter OR workload OR carries OR targets) when:7d'
+        )
+        url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
+        response = requests.get(
+            url,
+            headers={"User-Agent": "dfs-optimizer/0.1"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return team, school, response.content
+
+    feeds = []
+    selected = tuple(
+        (team, team_names.get(team, team)) for team in sorted(slate.teams)
+    )
+    with ThreadPoolExecutor(max_workers=min(6, len(selected) or 1)) as executor:
+        pending = {
+            executor.submit(fetch, team, school): team
+            for team, school in selected
+        }
+        for future in as_completed(pending):
+            try:
+                feeds.append(future.result())
+            except requests.RequestException:
+                continue
+
+    players_by_team = {
+        team: tuple(player.name for player in slate.players if player.team == team)
+        for team in slate.teams
+    }
+    candidates = []
+    seen = set()
+    for team, school, content in feeds:
+        try:
+            items = ET.fromstring(content).findall("./channel/item")
+        except ET.ParseError:
+            continue
+        school_words = set(_normalize(school).split())
+        for item in items:
+            title = (item.findtext("title") or "").strip()
+            url = (item.findtext("link") or "").strip()
+            if not title or not url or url in seen:
+                continue
+            matches = tuple(
+                name for name in players_by_team.get(team, ())
+                if _player_mentioned(name, title)
+            )
+            topics = _topics(title)
+            if not matches or not topics:
+                continue
+            source_node = item.find("source")
+            source = (
+                (source_node.text or "").strip()
+                if source_node is not None else "Unknown source"
+            )
+            source_words = set(_normalize(source).split())
+            # One distinctive school word in the publisher is enough for
+            # official athletics brands such as "Michigan Athletics". Very
+            # short/common words are excluded to prevent false trust.
+            trusted = bool({
+                word for word in school_words & source_words if len(word) >= 5
+            })
+            candidates.append(NFLNewsCandidate(
+                team=team,
+                title=title,
+                source=source,
+                url=url,
+                published_at=_published(item.findtext("pubDate")),
+                matched_players=matches,
+                topics=topics,
+                trusted_source=trusted,
+            ))
+            seen.add(url)
+    return tuple(sorted(
+        candidates, key=lambda item: item.published_at or "", reverse=True
+    ))
 
 
 def nfl_news_snapshot(candidates: tuple[NFLNewsCandidate, ...]) -> bytes:

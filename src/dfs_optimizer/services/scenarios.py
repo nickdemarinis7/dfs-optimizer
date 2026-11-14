@@ -7,6 +7,10 @@ from dataclasses import dataclass
 from dfs_optimizer.models import Position
 
 
+PORTFOLIO_SELECTION_SIMULATIONS = 2_000
+FINAL_REVIEW_SIMULATIONS = 5_000
+
+
 @dataclass(frozen=True, slots=True)
 class LineupScenarioAnalysis:
     lineup_number: int

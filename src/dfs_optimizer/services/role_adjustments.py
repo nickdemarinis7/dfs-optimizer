@@ -55,6 +55,8 @@ def apply_current_role_adjustments(
     expanded. A player's old per-game history is a poor median after a material
     promotion, but nominal depth order alone cannot justify nearly doubling it.
     """
+    if slate.sport == Sport.CFB:
+        return _apply_cfb_role_adjustments(slate, projections, contexts)
     if slate.sport != Sport.NFL or not contexts:
         return projections, ()
     context_by_id = {item.platform_id: item for item in contexts}
@@ -64,21 +66,48 @@ def apply_current_role_adjustments(
     player_by_id = {item.platform_id: item for item in slate.players}
     unavailable = {"IR", "O", "OUT", "INACTIVE", "INJURED RESERVE"}
     healthy_leaders: set[tuple[str, Position]] = set()
-    unavailable_qb1_by_team: dict[str, Projection] = {}
+    unavailable_qb1_by_team: dict[str, tuple[Player, Projection | None]] = {}
+    active_qb1_by_team: dict[str, Player] = {}
     for player in slate.players:
         context = context_by_id.get(player.platform_id)
-        if context is None or context.depth_chart_position != 1:
+        if context is None:
+            continue
+        status = (context.injury_status or player.status or "").strip().upper()
+        if (
+            player.primary_position == Position.QB
+            and context.depth_chart_position == 1
+            and context.active is not False
+            and status not in unavailable
+        ):
+            active_qb1_by_team[player.team] = player
+        if context.depth_chart_position == 1 and context.active is not False and status not in unavailable:
+            healthy_leaders.add((player.team, player.primary_position))
+    # Current depth feeds often reorder the chart after an injury. In that
+    # state the replacement is already labelled QB1 and the unavailable former
+    # starter QB2, so depth order by itself loses the fact that this is a
+    # replacement start. A higher-salaried unavailable quarterback is a strong
+    # slate-specific signal of the displaced starter and remains available even
+    # when OUT players were removed from the projection set.
+    for player in slate.players:
+        if player.primary_position != Position.QB:
+            continue
+        context = context_by_id.get(player.platform_id)
+        if context is None:
             continue
         status = (context.injury_status or player.status or "").strip().upper()
         if context.active is not False and status not in unavailable:
-            healthy_leaders.add((player.team, player.primary_position))
-        elif player.primary_position == Position.QB:
-            projection = projection_by_id.get(player.platform_id)
-            if projection is not None:
-                unavailable_qb1_by_team[player.team] = projection
+            continue
+        active_qb1 = active_qb1_by_team.get(player.team)
+        displaced_starter = context.depth_chart_position == 1 or (
+            active_qb1 is not None and player.salary > active_qb1.salary
+        )
+        if displaced_starter:
+            unavailable_qb1_by_team[player.team] = (
+                player, projection_by_id.get(player.platform_id)
+            )
 
     replacement_qb_ids: set[str] = set()
-    for team in unavailable_qb1_by_team:
+    for team, (unavailable_qb, _) in unavailable_qb1_by_team.items():
         candidates = []
         for player in slate.players:
             context = context_by_id.get(player.platform_id)
@@ -89,7 +118,7 @@ def apply_current_role_adjustments(
                 player.team == team
                 and player.primary_position == Position.QB
                 and context is not None
-                and (context.depth_chart_position or 1) > 1
+                and player.platform_id != unavailable_qb.platform_id
                 and context.active is not False
                 and (status or "").strip().upper() not in unavailable
                 and player.platform_id in projection_by_id
@@ -98,7 +127,10 @@ def apply_current_role_adjustments(
         if candidates:
             replacement_qb_ids.add(min(
                 candidates,
-                key=lambda player: context_by_id[player.platform_id].depth_chart_position or 99,
+                key=lambda player: (
+                    context_by_id[player.platform_id].depth_chart_position or 99,
+                    -player.salary,
+                ),
             ).platform_id)
 
     # An unavailable lead skill player can make a modest historical sample
@@ -222,29 +254,44 @@ def apply_current_role_adjustments(
     for projection in projections:
         if projection.platform_id in replacement_qb_ids:
             player = player_by_id[projection.platform_id]
-            starter = unavailable_qb1_by_team[player.team]
+            unavailable_qb, starter = unavailable_qb1_by_team[player.team]
+
+            # A confirmed replacement deserves a viable starter projection,
+            # but not the same certainty as the established QB he replaced.
+            # Preserve ceiling outcomes while trimming the median and widening
+            # the downside. This prevents a reordered depth chart from making
+            # a replacement look like an ordinary healthy QB1.
+            replacement_share = .65
 
             def promoted(current, starter_value):
                 if starter_value is None:
                     return current
-                target = starter_value * .70
+                target = starter_value * replacement_share
                 return target if current is None else max(current, target)
 
-            target = max(projection.projected_points, starter.projected_points * .70)
+            anchor = (
+                starter.projected_points * replacement_share
+                if starter is not None
+                else (unavailable_qb.platform_average or 0) * replacement_share
+            )
+            target = max(projection.projected_points * .90, anchor)
             factor = target / projection.projected_points if projection.projected_points else 1.0
             bust = projection.bust_probability
-            if starter.bust_probability is not None:
-                replacement_bust = min(1.0, starter.bust_probability + .15)
-                bust = replacement_bust if bust is None else max(bust, replacement_bust)
+            starter_bust = starter.bust_probability if starter is not None else None
+            replacement_bust = min(1.0, (starter_bust or .10) + .25)
+            bust = replacement_bust if bust is None else max(bust, replacement_bust)
+            starter_ceiling = starter.ceiling if starter is not None else None
+            starter_p75 = starter.p75 if starter is not None else None
+            starter_p90 = starter.p90 if starter is not None else None
             updated = replace(
                 projection,
                 projected_points=target,
-                floor=promoted(projection.floor, starter.floor),
-                ceiling=promoted(projection.ceiling, starter.ceiling),
-                p10=promoted(projection.p10, starter.p10),
-                p25=promoted(projection.p25, starter.p25),
-                p75=promoted(projection.p75, starter.p75),
-                p90=promoted(projection.p90, starter.p90),
+                floor=(projection.floor * factor if projection.floor is not None else None),
+                ceiling=promoted(projection.ceiling, starter_ceiling),
+                p10=(projection.p10 * factor if projection.p10 is not None else None),
+                p25=(projection.p25 * factor if projection.p25 is not None else None),
+                p75=promoted(projection.p75, starter_p75),
+                p90=promoted(projection.p90, starter_p90),
                 bust_probability=bust,
             )
             adjusted.append(updated)
@@ -257,7 +304,10 @@ def apply_current_role_adjustments(
                 factor=factor,
                 original_projection=projection.projected_points,
                 adjusted_projection=updated.projected_points,
-                reason="replacement QB behind an unavailable QB1",
+                reason=(
+                    f"replacement QB for unavailable higher-priority starter "
+                    f"{unavailable_qb.name}; uncertainty adjustment applied"
+                ),
             ))
             continue
         if projection.platform_id in replacement_skill_ids:
@@ -311,6 +361,40 @@ def apply_current_role_adjustments(
             ))
             continue
         detail = factors.get(projection.platform_id or "")
+        player = player_by_id.get(projection.platform_id or "")
+        if (
+            player is not None
+            and player.primary_position == Position.DST
+            and player.opponent in unavailable_qb1_by_team
+        ):
+            factor = 1.15
+            scale = lambda value, multiplier=factor: (
+                value * multiplier if value is not None else None
+            )
+            updated = replace(
+                projection,
+                projected_points=projection.projected_points * factor,
+                ceiling=scale(projection.ceiling, 1.20),
+                p75=scale(projection.p75, 1.15),
+                p90=scale(projection.p90, 1.20),
+                bust_probability=(
+                    max(0.0, projection.bust_probability - .05)
+                    if projection.bust_probability is not None else None
+                ),
+            )
+            adjusted.append(updated)
+            audit.append(RoleAdjustment(
+                platform_id=player.platform_id,
+                player=player.name,
+                team=player.team,
+                position=player.primary_position.value,
+                depth_order=0,
+                factor=factor,
+                original_projection=projection.projected_points,
+                adjusted_projection=updated.projected_points,
+                reason="opponent is starting a replacement quarterback",
+            ))
+            continue
         if detail is None:
             adjusted.append(projection)
             continue
@@ -372,18 +456,41 @@ def apply_current_role_adjustments(
             guarded.append(projection)
             continue
 
-        target = platform_average * .60
+        # A confirmed, healthy QB1 is materially different from the other
+        # skill-position starters guarded here. Every offensive snap flows
+        # through him, and a couple of extreme run-heavy or partial box-score
+        # samples can otherwise drive the historical forecast below kickers.
+        # The salary feed's season average is therefore a stronger anchor for
+        # quarterbacks. Limited/questionable players and non-QB1s are already
+        # excluded by ``eligible`` above.
+        starter_floor_ratio = .80 if player.primary_position == Position.QB else .60
+        target = platform_average * starter_floor_ratio
         factor = target / projection.projected_points
         scale = lambda value: value * factor if value is not None else None
+        # The starter floor corrects a relief/partial-game median. It should
+        # not multiply an already noisy one-game upper tail without bound.
+        guarded_ceiling = min(
+            scale(projection.ceiling) or target * 1.8,
+            target * 2.25,
+        )
+        guarded_p75 = min(
+            scale(projection.p75) or target * 1.3,
+            target * 1.65,
+            guarded_ceiling,
+        )
+        guarded_p90 = min(
+            scale(projection.p90) or guarded_ceiling,
+            guarded_ceiling,
+        )
         updated = replace(
             projection,
             projected_points=target,
             floor=scale(projection.floor),
-            ceiling=scale(projection.ceiling),
+            ceiling=guarded_ceiling,
             p10=scale(projection.p10),
             p25=scale(projection.p25),
-            p75=scale(projection.p75),
-            p90=scale(projection.p90),
+            p75=guarded_p75,
+            p90=guarded_p90,
         )
         guarded.append(updated)
         audit.append(RoleAdjustment(
@@ -401,3 +508,104 @@ def apply_current_role_adjustments(
             ),
         ))
     return tuple(guarded), tuple(audit)
+
+
+def _apply_cfb_role_adjustments(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    contexts: tuple[PlayerContext, ...],
+) -> tuple[tuple[Projection, ...], tuple[RoleAdjustment, ...]]:
+    """Apply bounded current-role corrections to CFB distributions.
+
+    College depth charts are less authoritative than NFL active-roster data,
+    so ordinary RB2/WR2 labels do not change a median by themselves. Explicit
+    role reports, reserve listings, backup quarterbacks, and deep players with
+    unstable recent opportunity do. This closes the gap where a stale season
+    sample could remain the optimizer's median despite a current reserve role.
+    """
+    if not contexts:
+        return projections, ()
+    players = {player.platform_id: player for player in slate.players}
+    context_by_id = {item.platform_id: item for item in contexts}
+    adjusted = []
+    audit = []
+    role_factors = {
+        "expanded": 1.15,
+        "normal": 1.0,
+        "committee": .85,
+        "limited": .55,
+    }
+    for projection in projections:
+        player_id = projection.platform_id or ""
+        player = players.get(player_id)
+        context = context_by_id.get(player_id)
+        if player is None or context is None:
+            adjusted.append(projection)
+            continue
+        depth = context.depth_chart_position or 0
+        expected_role = (context.expected_role or "").strip().casefold()
+        factor = 1.0
+        reason = ""
+        if expected_role in role_factors:
+            factor = (
+                .45 if expected_role == "limited" and depth >= 99
+                else role_factors[expected_role]
+            )
+            reason = f"confirmed pre-lock {expected_role} role"
+            if context.role_note:
+                reason += f": {context.role_note}"
+        elif player.primary_position == Position.QB and depth >= 2:
+            factor = .55
+            reason = f"QB{depth} on the current depth chart"
+        elif depth >= 99:
+            factor = .45
+            reason = "listed outside the playable depth chart"
+        elif (
+            projection.opportunity_stability is not None
+            and projection.opportunity_stability < .60
+        ):
+            if player.primary_position == Position.RB and depth >= 3:
+                factor = .65
+            elif player.primary_position == Position.TE and depth >= 2:
+                factor = .75
+            elif player.primary_position == Position.WR and depth >= 3:
+                factor = .75
+            if factor < 1:
+                reason = (
+                    f"{player.primary_position.value}{depth} with unstable "
+                    "recent team-opportunity share"
+                )
+        if abs(factor - 1) < .001:
+            adjusted.append(projection)
+            continue
+
+        def scale(value):
+            return value * factor if value is not None else None
+
+        bust = projection.bust_probability
+        if factor < 1:
+            bust = max(bust or 0, .60 if factor <= .55 else .48)
+        updated = replace(
+            projection,
+            projected_points=projection.projected_points * factor,
+            floor=scale(projection.floor),
+            ceiling=scale(projection.ceiling),
+            p10=scale(projection.p10),
+            p25=scale(projection.p25),
+            p75=scale(projection.p75),
+            p90=scale(projection.p90),
+            bust_probability=bust,
+        )
+        adjusted.append(updated)
+        audit.append(RoleAdjustment(
+            platform_id=player_id,
+            player=player.name,
+            team=player.team,
+            position=player.primary_position.value,
+            depth_order=depth,
+            factor=factor,
+            original_projection=projection.projected_points,
+            adjusted_projection=updated.projected_points,
+            reason=reason,
+        ))
+    return tuple(adjusted), tuple(audit)

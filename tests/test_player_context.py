@@ -17,6 +17,7 @@ from dfs_optimizer.services.player_context import (
     merge_player_context_sources,
     player_context_csv_template,
     player_context_snapshot,
+    started_game_player_ids,
     summarize_prelock_context,
     verified_player_context_ids,
     unverified_selected_player_ids,
@@ -352,6 +353,42 @@ class PlayerContextTests(unittest.TestCase):
         self.assertEqual(summary.unmatched_player_ids, frozenset({"wr"}))
         self.assertEqual(len(summary.games_starting_soon), 1)
         self.assertEqual(summary.timed_games, 1)
+
+        before_lock = started_game_player_ids(
+            slate,
+            now=datetime(2026, 10, 9, 23, 59, tzinfo=timezone.utc),
+        )
+        at_lock = started_game_player_ids(
+            slate,
+            now=datetime(2026, 10, 10, 0, 0, tzinfo=timezone.utc),
+        )
+
+        self.assertEqual(before_lock, frozenset())
+        self.assertEqual(
+            at_lock,
+            frozenset(player.platform_id for player in timed_players),
+        )
+
+    def test_started_game_filter_keeps_untimed_players_eligible(self) -> None:
+        timed = Player(
+            "timed", "Timed Player", Position.WR, (Position.WR,),
+            7000, "DAL", "TB", "DAL@TB 10/09/2026 08:00PM ET",
+        )
+        untimed = Player(
+            "untimed", "Untimed Player", Position.WR, (Position.WR,),
+            7000, "NYG", "PHI", "NYG@PHI",
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.CLASSIC,
+            (timed, untimed), "test.csv",
+        )
+
+        locked = started_game_player_ids(
+            slate,
+            now=datetime(2026, 10, 10, 0, 1, tzinfo=timezone.utc),
+        )
+
+        self.assertEqual(locked, frozenset({"timed"}))
 
     def test_blank_context_row_does_not_count_as_verified(self) -> None:
         contexts = (

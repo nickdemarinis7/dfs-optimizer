@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import math
 
 from dfs_optimizer.models import ContestFormat, Position, Projection, Slate, Sport
@@ -16,6 +16,117 @@ NFL_CLASSIC_OWNERSHIP_MODEL_VERSION = "nfl-classic-v2"
 # every slate toward a handful of maximum-owned players.
 NFL_CLASSIC_OWNERSHIP_TEMPERATURE = 1.35
 NFL_SHOWDOWN_OWNERSHIP_TEMPERATURE = 1.15
+OWNERSHIP_CALIBRATION_VERSION = "ownership-bias-calibration-v1"
+
+
+@dataclass(frozen=True, slots=True)
+class OwnershipCalibrationReport:
+    applied: bool
+    slate_records: int
+    player_samples: int
+    position_adjustments: tuple[tuple[str, float], ...] = ()
+
+
+def calibrate_estimated_ownership(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    records: tuple[dict, ...],
+    *,
+    minimum_samples: int = 20,
+    minimum_position_samples: int = 8,
+) -> tuple[tuple[Projection, ...], OwnershipCalibrationReport]:
+    """Correct recurring bias using only the same platform and format."""
+    matching = tuple(
+        record for record in records
+        if record.get("platform") == slate.platform.value
+        and record.get("sport") == slate.sport.value
+        and record.get("contest_format") == slate.contest_format.value
+    )
+    errors_by_position: dict[str, list[float]] = defaultdict(list)
+    samples = 0
+    for record in matching:
+        for row in record.get("player_calibration", ()):
+            projected = row.get("projected_ownership")
+            actual = row.get("actual_ownership")
+            if projected is None or actual is None:
+                continue
+            errors_by_position[str(row.get("position") or "Unknown")].append(
+                float(actual) - float(projected)
+            )
+            samples += 1
+    if samples < minimum_samples:
+        return projections, OwnershipCalibrationReport(False, len(matching), samples)
+
+    adjustments = {
+        position: max(-5.0, min(5.0, sum(errors) / len(errors)))
+        * len(errors) / (len(errors) + 20)
+        for position, errors in errors_by_position.items()
+        if len(errors) >= minimum_position_samples
+    }
+    if not adjustments:
+        return projections, OwnershipCalibrationReport(False, len(matching), samples)
+
+    players = {player.platform_id: player for player in slate.players}
+    corrected = {
+        item.platform_id: max(
+            0.05,
+            (item.projected_ownership or 0)
+            + adjustments.get(players[item.platform_id].primary_position.value, 0),
+        )
+        for item in projections
+        if item.platform_id in players and item.projected_ownership is not None
+    }
+    roster_size = (
+        single_game_rules_for(slate.platform).lineup_size
+        if slate.contest_format == ContestFormat.SINGLE_GAME
+        else classic_rules_for(slate.platform, slate.sport).lineup_size
+    )
+    cap = 85.0 if slate.contest_format == ContestFormat.SINGLE_GAME else 45.0
+    normalized = _scale_with_cap(corrected, roster_size * 100.0, cap=cap)
+    output = tuple(
+        replace(item, projected_ownership=round(normalized[item.platform_id], 2))
+        if item.platform_id in normalized else item
+        for item in projections
+    )
+    return output, OwnershipCalibrationReport(
+        True,
+        len(matching),
+        samples,
+        tuple(sorted((key, round(value, 3)) for key, value in adjustments.items())),
+    )
+
+
+def apply_saved_ownership_calibration(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    position_adjustments,
+) -> tuple[Projection, ...]:
+    """Replay a calibration captured in a run package without live records."""
+    adjustments = {str(key): float(value) for key, value in position_adjustments}
+    if not adjustments:
+        return projections
+    players = {player.platform_id: player for player in slate.players}
+    corrected = {
+        item.platform_id: max(
+            .05,
+            (item.projected_ownership or 0)
+            + adjustments.get(players[item.platform_id].primary_position.value, 0),
+        )
+        for item in projections
+        if item.platform_id in players and item.projected_ownership is not None
+    }
+    roster_size = (
+        single_game_rules_for(slate.platform).lineup_size
+        if slate.contest_format == ContestFormat.SINGLE_GAME
+        else classic_rules_for(slate.platform, slate.sport).lineup_size
+    )
+    cap = 85.0 if slate.contest_format == ContestFormat.SINGLE_GAME else 45.0
+    normalized = _scale_with_cap(corrected, roster_size * 100.0, cap=cap)
+    return tuple(
+        replace(item, projected_ownership=round(normalized[item.platform_id], 2))
+        if item.platform_id in normalized else item
+        for item in projections
+    )
 
 
 def estimate_nfl_ownership(

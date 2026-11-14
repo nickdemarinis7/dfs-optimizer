@@ -26,7 +26,8 @@ from dfs_optimizer.rules import cfb_scoring_for, classic_rules_for
 from .player_context import PlayerContext
 
 
-CFB_FORECAST_MODEL_VERSION = "cfb-recent-usage-v9"
+CFB_FORECAST_MODEL_VERSION = "cfb-team-share-v11"
+CFB_OWNERSHIP_MODEL_VERSION = "cfb-classic-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,7 @@ class CFBGameEnvironment:
 
 @dataclass(slots=True)
 class _GameStats:
+    passing_attempts: float = 0
     passing_yards: float = 0
     passing_touchdowns: float = 0
     interceptions_thrown: float = 0
@@ -51,6 +53,27 @@ class _GameStats:
     receiving_yards: float = 0
     receiving_touchdowns: float = 0
     targets: float = 0
+
+
+@dataclass(slots=True)
+class _TeamGameStats:
+    pass_attempts: float = 0
+    rush_attempts: float = 0
+    targets: float = 0
+    passing_yards: float = 0
+    rushing_yards: float = 0
+    touchdowns: float = 0
+    interceptions: float = 0
+
+    @property
+    def offensive_proxy(self) -> float:
+        """Team scoring-opportunity proxy used for broad opponent strength."""
+        return (
+            self.passing_yards / 25
+            + self.rushing_yards / 10
+            + self.touchdowns * 6
+            - self.interceptions * 2
+        )
 
 
 def historically_verified_cfb_player_ids(
@@ -139,6 +162,7 @@ def infer_cfb_team_names_from_file(
                 for column in (
                     "completion_player", "rush_player", "reception_player",
                     "target_player", "interception_thrown_player",
+                    "incompletion_player",
                 )
                 if _valid_name(row.get(column))
             }
@@ -242,6 +266,7 @@ def build_cfb_projections_from_file(
         players_by_name[_normalize(player.name)].append(player)
 
     games: dict[tuple[str, str, str, str, int], _GameStats] = defaultdict(_GameStats)
+    team_games: dict[tuple[str, str, int], _TeamGameStats] = defaultdict(_TeamGameStats)
     team_weeks: dict[str, set[int]] = defaultdict(set)
     team_votes: dict[str, Counter[str]] = defaultdict(Counter)
     with Path(source).open(encoding="utf-8", newline="") as handle:
@@ -259,11 +284,36 @@ def build_cfb_projections_from_file(
             period = int(_number(row.get("period")))
             if slate.platform == Platform.FANDUEL and period >= 7:
                 continue
+            completion = _normalized_value(row, "completion_player")
+            rush = _normalized_value(row, "rush_player")
+            reception = _normalized_value(row, "reception_player")
+            target = _normalized_value(row, "target_player")
+            interception = _normalized_value(row, "interception_thrown_player")
+            incompletion = _normalized_value(row, "incompletion_player")
+            touchdown = _normalized_value(row, "touchdown_player")
+            if team and game_id:
+                team_stats = team_games[(team, game_id, week)]
+                if completion or incompletion or interception:
+                    team_stats.pass_attempts += 1
+                if rush:
+                    team_stats.rush_attempts += 1
+                    team_stats.rushing_yards += _number(row.get("rush_yds"))
+                if target:
+                    team_stats.targets += 1
+                if completion:
+                    team_stats.passing_yards += _number(row.get("completion_yds"))
+                if touchdown:
+                    team_stats.touchdowns += 1
+                if interception:
+                    team_stats.interceptions += _number(
+                        row.get("interception_thrown_stat"), default=1
+                    )
             names = {
                 _normalize(row.get(column, ""))
                 for column in (
                     "completion_player", "rush_player", "reception_player",
                     "target_player", "interception_thrown_player",
+                    "incompletion_player",
                 )
                 if _valid_name(row.get(column))
             }
@@ -274,20 +324,20 @@ def build_cfb_projections_from_file(
                 for player in players_by_name[normalized]:
                     team_votes[player.team][team] += 1
 
-            completion = _normalized_value(row, "completion_player")
-            rush = _normalized_value(row, "rush_player")
-            reception = _normalized_value(row, "reception_player")
-            target = _normalized_value(row, "target_player")
-            interception = _normalized_value(row, "interception_thrown_player")
-            touchdown = _normalized_value(row, "touchdown_player")
-            identities = {completion, rush, reception, target, interception} - {""}
+            identities = {
+                completion, rush, reception, target, interception, incompletion,
+            } - {""}
             for normalized in identities & players_by_name.keys():
                 stats = games[(normalized, team, opponent, game_id, week)]
                 if normalized == completion:
+                    stats.passing_attempts += 1
                     stats.passing_yards += _number(row.get("completion_yds"))
                     if touchdown:
                         stats.passing_touchdowns += 1
+                if normalized == incompletion:
+                    stats.passing_attempts += 1
                 if normalized == interception:
+                    stats.passing_attempts += 1
                     stats.interceptions_thrown += _number(
                         row.get("interception_thrown_stat"), default=1
                     )
@@ -309,7 +359,7 @@ def build_cfb_projections_from_file(
         for abbreviation, votes in team_votes.items()
         if votes
     }
-    game_points: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
+    game_points: dict[str, list[tuple[int, float, float, float]]] = defaultdict(list)
     defense_points: dict[tuple[str, Position], list[float]] = defaultdict(list)
     scoring = cfb_scoring_for(slate.platform)
     for player in available:
@@ -332,18 +382,45 @@ def build_cfb_projections_from_file(
                 receiving_yards=stats.receiving_yards,
                 receiving_touchdowns=stats.receiving_touchdowns,
             ))
-            opportunity = stats.rushing_attempts + max(
-                stats.targets, stats.receptions
+            opportunity = (
+                stats.passing_attempts + stats.rushing_attempts
+                if player.primary_position == Position.QB
+                else stats.rushing_attempts + max(stats.targets, stats.receptions)
             )
-            game_points[player.platform_id].append((week, points, float(opportunity)))
+            team_stats = team_games.get((team, game_id, week), _TeamGameStats())
+            if player.primary_position == Position.QB:
+                denominator = team_stats.pass_attempts + team_stats.rush_attempts
+            elif player.primary_position == Position.RB:
+                denominator = team_stats.rush_attempts + team_stats.targets
+            else:
+                denominator = team_stats.targets
+            opportunity_share = opportunity / denominator if denominator > 0 else 0.0
+            game_points[player.platform_id].append(
+                (week, points, float(opportunity), opportunity_share)
+            )
             defense_points[(opponent, player.primary_position)].append(points)
+
+    defensive_environment: dict[str, list[float]] = defaultdict(list)
+    for (team, game_id, week), stats in team_games.items():
+        opponents = {
+            key[2] for key in games
+            if key[1] == team and key[3] == game_id and key[4] == week
+        }
+        for opponent in opponents:
+            defensive_environment[opponent].append(stats.offensive_proxy)
+    all_defensive_samples = [
+        value for values in defensive_environment.values() for value in values
+    ]
+    average_defensive_proxy = (
+        statistics.fmean(all_defensive_samples) if all_defensive_samples else 0
+    )
 
     # Opponent adjustments use only matched slate players, keeping the model
     # position-aware without requiring a separate team-name crosswalk.
     position_means = {
         position: statistics.fmean(
             points for player in available if player.primary_position == position
-            for _, points, _ in game_points.get(player.platform_id, ())
+            for _, points, _, _ in game_points.get(player.platform_id, ())
         )
         for position in {player.primary_position for player in available}
         if any(
@@ -361,14 +438,14 @@ def build_cfb_projections_from_file(
         # least one current-season touch, target, or pass event.
         if not observed:
             continue
-        observed_weeks = {week for week, _, _ in observed}
+        observed_weeks = {week for week, _, _, _ in observed}
 
         expected_team = team_names.get(player.team)
         missed_latest_team_week = False
         if expected_team:
             observed_by_week = {
-                week: (points, opportunity)
-                for week, points, opportunity in observed
+                week: (points, opportunity, share)
+                for week, points, opportunity, share in observed
             }
             active_team_weeks = sorted(
                 week for week in team_weeks.get(expected_team, ())
@@ -388,8 +465,9 @@ def build_cfb_projections_from_file(
                 observed = [
                     (
                         week,
-                        observed_by_week.get(week, (0.0, 0.0))[0],
-                        observed_by_week.get(week, (0.0, 0.0))[1],
+                        observed_by_week.get(week, (0.0, 0.0, 0.0))[0],
+                        observed_by_week.get(week, (0.0, 0.0, 0.0))[1],
+                        observed_by_week.get(week, (0.0, 0.0, 0.0))[2],
                     )
                     for week in active_team_weeks
                 ]
@@ -407,7 +485,7 @@ def build_cfb_projections_from_file(
                 and teammate.primary_position == Position.QB
                 and any(
                     week == max(team_weeks.get(expected_team, {observed[-1][0]}))
-                    for week, _, _ in game_points.get(
+                    for week, _, _, _ in game_points.get(
                         teammate.platform_id, ()
                     )
                 )
@@ -425,26 +503,56 @@ def build_cfb_projections_from_file(
             projected = recent_mean * (.45 + .35 * reliability) + platform_average * (.55 - .35 * reliability)
             season_opportunity = statistics.fmean(item[2] for item in observed)
             recent_opportunity = statistics.fmean(item[2] for item in observed[-2:])
+            season_share = statistics.fmean(item[3] for item in observed)
+            recent_share = statistics.fmean(item[3] for item in observed[-2:])
+            qb_median_cap = None
             # CFB roles move quickly. For skill players, reward a sustained two-game
             # opportunity increase while sharply discounting players who are barely
             # seeing touches or targets. Quarterbacks are excluded because this feed
             # does not expose pass attempts reliably enough to measure their workload.
             if player.primary_position in {Position.RB, Position.WR, Position.TE}:
-                if season_opportunity > 0:
+                if season_share > 0:
                     projected *= min(
                         1.18,
-                        max(.82, recent_opportunity / season_opportunity),
+                        max(.82, recent_share / season_share),
                     )
                 if recent_opportunity < 2:
                     projected *= .72
                 elif recent_opportunity < 4:
                     projected *= .86
+            elif player.primary_position == Position.QB:
+                # Salary-site averages are a useful market prior, while the
+                # play feed can exaggerate a quarterback's median after a few
+                # explosive rushing or overtime games. Keep genuine upside in
+                # the range, but do not promote that tail into the base case.
+                robust_recent = statistics.median(item[1] for item in recent)
+                candidate_qb_cap = (
+                    platform_average * 1.10
+                    if platform_average > 0
+                    else robust_recent * 1.15
+                )
+                if candidate_qb_cap > 0:
+                    qb_median_cap = candidate_qb_cap
+                    projected = min(projected, qb_median_cap)
             values = [item[1] for item in observed]
             matchup = team_names.get(player.opponent)
             allowed = defense_points.get((matchup, player.primary_position), ())
             position_mean = position_means.get(player.primary_position, 0)
             if allowed and position_mean > 0:
                 projected *= min(1.15, max(.85, statistics.fmean(allowed) / position_mean))
+            elif average_defensive_proxy > 0 and matchup in defensive_environment:
+                # Use every offensive play in the history feed when the
+                # position-specific sample is sparse. Keep this deliberately
+                # smaller than the position adjustment and the betting-line
+                # adjustment so the same matchup is not counted twice.
+                projected *= min(
+                    1.05,
+                    max(
+                        .95,
+                        statistics.fmean(defensive_environment[matchup])
+                        / average_defensive_proxy,
+                    ),
+                )
             projected = max(0.0, projected)
             # The forecast median must remain below the player's demonstrated
             # upper-tail outcome. Otherwise an outlier recent average can
@@ -453,6 +561,8 @@ def build_cfb_projections_from_file(
             historical_p90 = max(0.0, _percentile(values, .90))
             if historical_p90 > 0:
                 projected = min(projected, historical_p90 * .95)
+            if qb_median_cap is not None:
+                projected = min(projected, qb_median_cap)
             p10 = min(projected, max(0.0, _percentile(values, .10)))
             p25 = min(projected, max(p10, _percentile(values, .25)))
             p75 = max(projected, _percentile(values, .75))
@@ -465,6 +575,20 @@ def build_cfb_projections_from_file(
                 p10 = min(p10, projected * .10)
                 p25 = min(p25, projected * .35)
                 bust = max(bust, .55 if recent_opportunity < 2 else .42)
+            elif player.primary_position == Position.QB:
+                recent_qb_opportunity = statistics.fmean(
+                    item[2] for item in observed[-2:]
+                )
+                season_qb_opportunity = statistics.fmean(
+                    item[2] for item in observed
+                )
+                if (
+                    season_qb_opportunity > 0
+                    and recent_qb_opportunity < season_qb_opportunity * .85
+                ):
+                    p10 = min(p10, projected * .25)
+                    p25 = min(p25, projected * .50)
+                    bust = max(bust, .40)
         projections.append(Projection(
             name=player.name,
             team=player.team,
@@ -513,6 +637,7 @@ def cfb_projection_input_snapshot(
                 for column in (
                     "completion_player", "rush_player", "reception_player",
                     "target_player", "interception_thrown_player",
+                    "incompletion_player",
                 )
                 if _valid_name(row.get(column))
             }

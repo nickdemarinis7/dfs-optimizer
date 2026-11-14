@@ -7,8 +7,11 @@ from dfs_optimizer.importers import import_salary_csv
 from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate, Sport
 from dfs_optimizer.services import (
     OpportunityAssessment,
+    recommended_cfb_maximum_fragile_players,
+    recommended_cfb_minimum_projection_ratio,
     suggest_max_once_player_ids,
     suggest_player_exposure_limits,
+    suggest_secondary_role_player_ids,
     trusted_showdown_core_ids,
 )
 from dfs_optimizer.services.player_context import PlayerContext
@@ -19,6 +22,216 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PortfolioRiskTests(unittest.TestCase):
+    def test_excludes_unverified_nfl_classic_practice_squad_profile(self) -> None:
+        player = Player(
+            "reserve", "Devin Neal", Position.RB,
+            (Position.RB, Position.FLEX), 4800, "WAS", "LAR", "LAR@WAS",
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.CLASSIC, (player,), "test", Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 7.7, platform_id=player.platform_id,
+            floor=2.9, ceiling=13.8, bust_probability=.375,
+            opportunity_stability=None,
+        )
+        sleeper_context = PlayerContext(
+            player.platform_id, None, None, None, True,
+        )
+
+        excluded = suggest_default_excluded_player_ids(
+            slate, (projection,), (sleeper_context,)
+        )
+
+        self.assertEqual(excluded, frozenset({player.platform_id}))
+
+    def test_confirmed_role_escapes_nfl_classic_reserve_filter(self) -> None:
+        player = Player(
+            "promoted", "Promoted back", Position.RB,
+            (Position.RB, Position.FLEX), 4800, "WAS", "LAR", "LAR@WAS",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test", Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 8, platform_id=player.platform_id,
+            opportunity_stability=None,
+        )
+        confirmed_context = PlayerContext(
+            player.platform_id, None, None, None, True,
+            expected_role="expanded", role_note="Elevated for game day",
+        )
+
+        self.assertEqual(
+            suggest_default_excluded_player_ids(
+                slate, (projection,), (confirmed_context,)
+            ),
+            frozenset(),
+        )
+
+    def test_recent_opportunity_escapes_nfl_classic_reserve_filter(self) -> None:
+        player = Player(
+            "active", "Active rotational back", Position.RB,
+            (Position.RB, Position.FLEX), 4800, "WAS", "LAR", "LAR@WAS",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test", Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 8, platform_id=player.platform_id,
+            opportunity_stability=.72,
+        )
+        context = PlayerContext(player.platform_id, None, None, None, True)
+
+        self.assertEqual(
+            suggest_default_excluded_player_ids(slate, (projection,), (context,)),
+            frozenset(),
+        )
+
+    def test_secondary_role_cluster_uses_depth_without_penalizing_wr2(self) -> None:
+        players = (
+            Player("rb2", "Second running back", Position.RB, (Position.RB,), 5000, "A", "B", "A@B"),
+            Player("te2", "Second tight end", Position.TE, (Position.TE,), 4000, "A", "B", "A@B"),
+            Player("wr2", "Starting wideout", Position.WR, (Position.WR,), 5000, "A", "B", "A@B"),
+            Player("wr3", "Package wideout", Position.WR, (Position.WR,), 4000, "A", "B", "A@B"),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, players, "test", Sport.NFL
+        )
+        contexts = tuple(
+            PlayerContext(
+                player.platform_id,
+                2 if player.platform_id != "wr3" else 3,
+                None, None, True,
+            )
+            for player in players
+        )
+
+        result = suggest_secondary_role_player_ids(slate, contexts)
+
+        self.assertEqual(result, frozenset({"rb2", "te2", "wr3"}))
+
+    def test_expanded_secondary_role_is_not_cluster_risk(self) -> None:
+        player = Player(
+            "rb2", "Promoted back", Position.RB, (Position.RB,), 5000,
+            "A", "B", "A@B",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test", Sport.NFL
+        )
+        context = PlayerContext(
+            player.platform_id, 2, None, None, True,
+            expected_role="expanded", role_note="RB1 out"
+        )
+
+        self.assertEqual(
+            suggest_secondary_role_player_ids(slate, (context,)), frozenset()
+        )
+
+    def test_cfb_tournament_limits_preserve_platform_specific_upside(self) -> None:
+        self.assertEqual(
+            recommended_cfb_maximum_fragile_players(Platform.DRAFTKINGS), 4
+        )
+        self.assertEqual(
+            recommended_cfb_maximum_fragile_players(Platform.FANDUEL), 2
+        )
+        self.assertEqual(
+            recommended_cfb_minimum_projection_ratio(Platform.FANDUEL, 2), .70
+        )
+        self.assertEqual(
+            recommended_cfb_minimum_projection_ratio(Platform.DRAFTKINGS, 2), .85
+        )
+
+    def test_unconfirmed_cfb_rb2_is_capped_to_one_portfolio_entry(self) -> None:
+        player = Player(
+            "rb2", "Committee back", Position.RB,
+            (Position.RB, Position.FLEX), 5300, "UCLA", "MINN", "UCLA@MINN",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test",
+            Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 14, platform_id=player.platform_id,
+            opportunity_stability=.8, confidence_score=95,
+        )
+        context = PlayerContext(player.platform_id, 2, None, None, True)
+
+        limits = suggest_player_exposure_limits(
+            slate, (projection,), (context,)
+        )
+
+        self.assertEqual(limits, {player.platform_id: .50})
+
+    def test_expanded_cfb_rb2_can_escape_depth_only_exposure_cap(self) -> None:
+        player = Player(
+            "rb2", "Promoted back", Position.RB,
+            (Position.RB, Position.FLEX), 5300, "UCLA", "MINN", "UCLA@MINN",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test",
+            Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 14, platform_id=player.platform_id,
+            opportunity_stability=.8, confidence_score=95,
+        )
+        context = PlayerContext(
+            player.platform_id, 2, None, None, True,
+            expected_role="expanded", role_note="RB1 ruled out",
+        )
+
+        self.assertEqual(
+            suggest_player_exposure_limits(slate, (projection,), (context,)), {}
+        )
+
+    def test_expanded_full_practice_player_escapes_stale_questionable_cap(self) -> None:
+        player = Player(
+            "promoted", "Promoted starter", Position.RB,
+            (Position.RB, Position.FLEX), 5300, "DEN", "CAR", "DEN@CAR",
+            status="Q",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test",
+            Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 14, platform_id=player.platform_id,
+            opportunity_stability=.8, confidence_score=95,
+        )
+        context = PlayerContext(
+            player.platform_id, 1, "Questionable",
+            "Full Participation in Practice", True,
+            expected_role="expanded", role_note="RB1",
+        )
+
+        self.assertEqual(
+            suggest_player_exposure_limits(slate, (projection,), (context,)), {}
+        )
+
+    def test_questionable_limited_returner_remains_strictly_capped(self) -> None:
+        player = Player(
+            "returning", "Returning receiver", Position.WR,
+            (Position.WR, Position.FLEX), 3800, "NE", "GB", "GB@NE",
+            status="Q",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test",
+            Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 10, platform_id=player.platform_id,
+            opportunity_stability=.8, confidence_score=90,
+        )
+        context = PlayerContext(
+            player.platform_id, 2, "Questionable",
+            "Limited Participation in Practice", True,
+        )
+
+        self.assertEqual(
+            suggest_player_exposure_limits(slate, (projection,), (context,)),
+            {player.platform_id: .34},
+        )
     def test_excludes_cfb_player_listed_in_ourlads_reserves(self) -> None:
         player = Player(
             "reserve", "Reserve receiver", Position.WR,
@@ -113,6 +326,33 @@ class PortfolioRiskTests(unittest.TestCase):
         )
 
         self.assertEqual(trusted, frozenset({player.platform_id}))
+
+    def test_questionable_dnp_player_cannot_be_universal_core(self) -> None:
+        player = Player(
+            "injured", "Questionable back", Position.RB, (Position.RB,),
+            9000, "JAX", "BAL", "BAL@JAX", status="Q",
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.SINGLE_GAME, (player,), "test",
+            Sport.NFL,
+        )
+        projection = Projection(
+            player.name, player.team, 15, platform_id=player.platform_id,
+            bust_probability=.2, opportunity_stability=.9,
+        )
+        assessment = OpportunityAssessment(
+            player.platform_id, player.name, 90, "Strong", (), 1,
+        )
+        context = PlayerContext(
+            player.platform_id, 1, "Questionable", "DNP", True,
+            expected_role="normal",
+        )
+
+        trusted = trusted_showdown_core_ids(
+            slate, (projection,), (context,), (assessment,)
+        )
+
+        self.assertEqual(trusted, frozenset())
 
     def test_trusted_showdown_core_keeps_only_strongest_qb_and_skill_player(self) -> None:
         players = (

@@ -8,8 +8,11 @@ import csv
 import io
 import json
 import math
+import re
 from zoneinfo import ZoneInfo
 
+from dfs_optimizer.data_sources.nfl_news import NFLNewsCandidate
+from dfs_optimizer.data_sources.nfl_props import NFL_TEAM_NAMES
 from dfs_optimizer.data_sources.nfl_weather import fetch_nws_hourly_forecast
 from dfs_optimizer.models import Slate
 from .player_context import PlayerContext
@@ -54,6 +57,7 @@ class TeamWeeklyContext:
     precipitation_probability: float | None = None
     weather_summary: str | None = None
     weather_source: str | None = None
+    game_total: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +80,113 @@ class PracticeTrajectory:
     observations: tuple[str, ...]
     latest: str
     improving: bool
+
+
+AUTOMATIC_NEWS_NOTE_PREFIX = "Automatic first-party news signal"
+
+
+def infer_high_confidence_news_signals(
+    candidates: tuple[NFLNewsCandidate, ...],
+) -> tuple[CoachSignal, ...]:
+    """Convert only explicit first-party workload headlines into role facts.
+
+    General reporting, predictions, and ambiguous phrases remain review-only.
+    Automatic signals require one matched player, an official team/NFL source,
+    and language that clearly states the intended workload. This deliberately
+    trades recall for precision because these signals change projections.
+    """
+    patterns = (
+        ("committee", re.compile(r"\b(split|share) (carries|touches|workload)\b|\bcommittee\b", re.I)),
+        ("limited", re.compile(r"\b(snap|pitch) count\b|\blimited (role|workload|snaps)\b|\bease[sd]? .* back\b", re.I)),
+        ("expanded", re.compile(r"\bexpanded role\b|\bbigger role\b|\bmore (carries|touches|targets)\b|\bincreased workload\b", re.I)),
+        ("normal", re.compile(r"\bfull[- ]go\b|\bno limitations\b|\bwill start\b|\bcleared to play\b|\bstarting workload\b", re.I)),
+    )
+    inferred = []
+    seen_players = set()
+    for item in candidates:
+        if len(item.matched_players) != 1 or not _is_first_party_news_source(item):
+            continue
+        signal = next(
+            (label for label, pattern in patterns if pattern.search(item.title)),
+            None,
+        )
+        player = item.matched_players[0]
+        if signal is None or (item.team, _normalized_name(player)) in seen_players:
+            continue
+        seen_players.add((item.team, _normalized_name(player)))
+        inferred.append(CoachSignal(
+            player=player,
+            team=item.team,
+            signal=signal,
+            confidence="high",
+            speaker=None,
+            published_at=item.published_at,
+            source_url=item.url,
+            note=f"{AUTOMATIC_NEWS_NOTE_PREFIX}: {item.title}",
+        ))
+    return tuple(inferred)
+
+
+def apply_inferred_news_signals_to_player_context(
+    slate: Slate,
+    contexts: tuple[PlayerContext, ...],
+    signals: tuple[CoachSignal, ...],
+) -> tuple[PlayerContext, ...]:
+    """Replace stale automatic news roles while preserving human overrides."""
+    cleared = tuple(
+        replace(item, expected_role=None, role_note=None)
+        if (item.role_note or "").startswith(AUTOMATIC_NEWS_NOTE_PREFIX)
+        else item
+        for item in contexts
+    )
+    manual_keys = {
+        (player.team, _normalized_name(player.name))
+        for player in slate.players
+        if (context := next(
+            (item for item in cleared if item.platform_id == player.platform_id),
+            None,
+        )) is not None
+        and context.expected_role
+    }
+    eligible = tuple(
+        signal for signal in signals
+        if (signal.team, _normalized_name(signal.player)) not in manual_keys
+    )
+    return apply_coach_signals_to_player_context(slate, cleared, eligible)
+
+
+def _is_first_party_news_source(item: NFLNewsCandidate) -> bool:
+    if item.trusted_source:
+        return True
+    source = _normalized_name(item.source)
+    if source in {"nfl com", "nfl"}:
+        return True
+    team_name = NFL_TEAM_NAMES.get(item.team, "")
+    nickname = _normalized_name(team_name).split()[-1:] or [""]
+    return bool(nickname[0] and nickname[0] in source.split())
+
+
+def supports_showdown_special_teams_scenario(
+    contexts: tuple[TeamWeeklyContext, ...],
+) -> bool:
+    """Return whether current slate facts warrant a K/DST-heavy candidate.
+
+    A short week by itself is deliberately insufficient. Historical NFL game
+    totals show no meaningful Thursday scoring penalty after the market total
+    is considered. Preserve the scenario for a genuinely low market total or
+    for adverse weather compounded by short rest.
+    """
+    low_total = any(
+        item.game_total is not None and item.game_total <= 44
+        for item in contexts
+    )
+    adverse_weather = any(
+        (item.precipitation_probability or 0) >= 50
+        or (item.wind_mph or 0) >= 15
+        for item in contexts
+    )
+    short_week = any(item.short_week for item in contexts)
+    return low_total or (adverse_weather and short_week)
 
 
 def build_weekly_context(
@@ -128,6 +239,7 @@ def build_weekly_context(
         kickoff = _kickoff_utc(row.get("gameday"), row.get("gametime"))
         temperature = _number(row.get("temp"))
         wind = _number(row.get("wind"))
+        game_total = _number(row.get("total_line"))
         notes = []
         if rest is not None and rest <= 6:
             notes.append(f"Short week ({rest} days rest)")
@@ -155,6 +267,7 @@ def build_weekly_context(
             notes=tuple(notes),
             home_team=home or None,
             kickoff_utc=kickoff,
+            game_total=game_total,
         ))
     return tuple(results)
 

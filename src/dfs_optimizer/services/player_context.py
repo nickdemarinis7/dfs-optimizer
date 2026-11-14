@@ -13,6 +13,10 @@ from zoneinfo import ZoneInfo
 from dfs_optimizer.data_sources.sleeper import load_sleeper_players
 from dfs_optimizer.data_sources.nflverse import download_nflverse_current_context
 from dfs_optimizer.data_sources.cfb_depth_charts import CFBDepthChartEntry
+from dfs_optimizer.data_sources.nfl_depth_charts import (
+    NFLDepthChartEntry,
+    load_nfl_receiver_depth_charts,
+)
 from dfs_optimizer.models import Position, Slate
 
 
@@ -30,6 +34,7 @@ class PlayerContext:
     expected_role: str | None = None
     role_note: str | None = None
     injury_reported: bool = False
+    alignment: str | None = None
 
     @property
     def role_label(self) -> str:
@@ -105,6 +110,19 @@ def fetch_player_context(
         date.today().year if date.today().month >= 3 else date.today().year - 1
     )
     try:
+        ourlads_context = match_ourlads_nfl_receiver_context(
+            slate,
+            load_nfl_receiver_depth_charts(
+                slate.teams,
+                cache_dir,
+                refresh=refresh,
+                max_age_hours=max_age_hours,
+            ),
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        ourlads_context = ()
+    combined = merge_player_context_sources(ourlads_context, sleeper_context)
+    try:
         paths = _current_nflverse_context_paths(
             current_season, cache_dir, refresh=refresh, max_age_hours=max_age_hours
         )
@@ -112,8 +130,8 @@ def fetch_player_context(
             slate, paths["depth_charts"], paths["injuries"]
         )
     except (OSError, ValueError):
-        return sleeper_context
-    return merge_player_context_sources(sleeper_context, nflverse_context)
+        return combined
+    return merge_player_context_sources(combined, nflverse_context)
 
 
 def merge_player_context_sources(
@@ -147,6 +165,7 @@ def merge_player_context_sources(
             current.expected_role,
             current.role_note,
             current.injury_reported or item.injury_reported,
+            current.alignment or item.alignment,
         )
     return tuple(merged.values())
 
@@ -184,6 +203,7 @@ def replace_player_context_status(
         expected_role=current.expected_role,
         role_note=current.role_note,
         injury_reported=True,
+        alignment=current.alignment,
     )
 
 
@@ -281,6 +301,7 @@ def player_context_snapshot(
                 "expected_role": item.expected_role,
                 "role_note": item.role_note,
                 "injury_reported": item.injury_reported,
+                "alignment": item.alignment,
             }
             for item in contexts
         ],
@@ -351,6 +372,38 @@ def match_nflverse_player_context(
             injury[3] if injury else None,
             None,
             injury_reported=injury is not None,
+        ))
+    return tuple(contexts)
+
+
+def match_ourlads_nfl_receiver_context(
+    slate: Slate,
+    entries: tuple[NFLDepthChartEntry, ...],
+) -> tuple[PlayerContext, ...]:
+    """Match Ourlads' LWR/RWR/SWR alignment and within-role depth."""
+    by_key = {
+        (_normalize(item.name), TEAM_ALIASES.get(item.team, item.team)): item
+        for item in entries
+    }
+    contexts = []
+    for player in slate.players:
+        if player.primary_position != Position.WR:
+            continue
+        team = TEAM_ALIASES.get(player.team, player.team)
+        entry = by_key.get((_normalize(player.name), team))
+        if entry is None:
+            continue
+        alignment = {"LWR": "LEFT", "RWR": "RIGHT", "SWR": "SLOT"}.get(
+            entry.position
+        )
+        contexts.append(PlayerContext(
+            platform_id=player.platform_id,
+            depth_chart_position=entry.depth,
+            injury_status=None,
+            practice_participation=None,
+            active=None,
+            role_note=f"Ourlads {entry.position} depth role",
+            alignment=alignment,
         ))
     return tuple(contexts)
 
@@ -610,7 +663,7 @@ def summarize_prelock_context(
     ))
     started = tuple(sorted(
         game for game, start in starts.items()
-        if start < current_time
+        if start <= current_time
     ))
     return PrelockSummary(
         unmatched_player_ids=frozenset(relevant_ids - context_by_id.keys()),
@@ -622,6 +675,32 @@ def summarize_prelock_context(
         started_games=started,
         timed_games=len(starts),
         total_games=len(slate.games),
+    )
+
+
+def started_game_player_ids(
+    slate: Slate,
+    *,
+    now: datetime | None = None,
+) -> frozenset[str]:
+    """Return players whose scheduled games have locked.
+
+    This is intended for fresh lineup generation. A late-swap workflow needs
+    separate handling because players from started games must remain fixed in
+    their original roster slots rather than simply being removed.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    started_games = {
+        game
+        for game in slate.games
+        if (start := _game_start(game)) is not None and start <= current_time
+    }
+    return frozenset(
+        player.platform_id
+        for player in slate.players
+        if player.game in started_games
     )
 
 
@@ -704,6 +783,7 @@ def match_cfb_depth_chart_context(
             continue
         matched = position_matches[0]
         is_reserve = getattr(matched, "reserve", False)
+        alignment = getattr(matched, "alignment", None)
         contexts.append(PlayerContext(
             platform_id=player.platform_id,
             # Reserve is a separate Ourlads category rather than an ordinary
@@ -713,7 +793,14 @@ def match_cfb_depth_chart_context(
             practice_participation=None,
             active=None,
             expected_role="limited" if is_reserve else None,
-            role_note="Listed under Ourlads reserves" if is_reserve else None,
+            role_note=(
+                "Listed under Ourlads reserves"
+                if is_reserve
+                else f"Ourlads WR-{alignment} depth role"
+                if alignment
+                else None
+            ),
+            alignment=alignment,
         ))
     return tuple(contexts)
 

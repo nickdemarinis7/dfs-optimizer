@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "NFL lineup optimizer for DraftKings and FanDuel"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["ortools>=9.12,<10", "requests>=2.32,<3", "streamlit>=1.40,<2"]
+dependencies = ["ortools>=9.12,<10", "pdfplumber>=0.11,<1", "requests>=2.32,<3", "streamlit>=1.40,<2"]
 
 [project.scripts]
 dfs-optimize = "dfs_optimizer.cli:main"

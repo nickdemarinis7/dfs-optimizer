@@ -43,6 +43,24 @@ class CFBDepthChartTests(unittest.TestCase):
                 ("RES", "prince strachan", 1),
             ],
         )
+        jaden = next(item for item in entries if item.name == "jaden bray")
+        self.assertEqual(jaden.alignment, "X")
+
+    def test_preserves_x_z_and_slot_receiver_alignments(self) -> None:
+        content = """
+        <table>
+          <tr><td>WR-X</td><td>4</td><td><a href='/ncaa-football-depth-charts/player/x-receiver/1'>X Receiver</a></td></tr>
+          <tr><td>WR-Z</td><td>1</td><td><a href='/ncaa-football-depth-charts/player/z-receiver/2'>Z Receiver</a></td></tr>
+          <tr><td>WR-SL</td><td>2</td><td><a href='/ncaa-football-depth-charts/player/slot-receiver/3'>Slot Receiver</a></td></tr>
+        </table>
+        """
+
+        entries = parse_cfb_depth_chart(content, "UNC")
+
+        self.assertEqual(
+            {item.name: item.alignment for item in entries},
+            {"x receiver": "X", "z receiver": "Z", "slot receiver": "SLOT"},
+        )
 
     def test_matches_reserve_as_a_limited_out_of_rotation_player(self) -> None:
         slate = Slate(

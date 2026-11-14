@@ -10,9 +10,12 @@ from .projections import (
     nfl_historical_input_snapshot,
 )
 from .risk import (
+    recommended_cfb_maximum_fragile_players,
+    recommended_cfb_minimum_projection_ratio,
     suggest_default_excluded_player_ids,
     suggest_max_once_player_ids,
     suggest_player_exposure_limits,
+    suggest_secondary_role_player_ids,
     trusted_showdown_core_ids,
 )
 from .confidence import apply_projection_confidence
@@ -22,6 +25,9 @@ from .ownership import (
     estimate_nfl_classic_ownership,
     estimate_nfl_ownership,
     estimate_nfl_showdown_ownership,
+    OWNERSHIP_CALIBRATION_VERSION,
+    OwnershipCalibrationReport,
+    calibrate_estimated_ownership,
 )
 from .opportunity import OpportunityAssessment, apply_opportunity_risk
 from .props import apply_nfl_prop_role_signals
@@ -35,6 +41,7 @@ from .player_context import (
     import_final_status_csv,
     import_player_context_csv,
     match_nflverse_player_context,
+    match_ourlads_nfl_receiver_context,
     match_cfb_depth_chart_context,
     match_player_context,
     merge_player_context_sources,
@@ -59,6 +66,11 @@ from .results_review import (
     review_contest_results,
 )
 from .portfolio import PortfolioDiagnostics, analyze_portfolio
+from .duplication import (
+    DUPLICATION_MODEL_VERSION,
+    LineupDuplicationRisk,
+    estimate_lineup_duplication_risk,
+)
 from .preflight import PreflightReport, preflight_lineups
 from .audit import AuditFinding, audit_lineups
 from .run_archive import build_run_archive, save_run_archive
@@ -85,8 +97,11 @@ __all__ = [
     "HistoricalDataCoverage",
     "AuditFinding",
     "PortfolioDiagnostics",
+    "DUPLICATION_MODEL_VERSION",
+    "LineupDuplicationRisk",
     "PreflightReport",
     "analyze_portfolio",
+    "estimate_lineup_duplication_risk",
     "audit_lineups",
     "apply_uploaded_ownership",
     "apply_uploaded_projection_consensus",
@@ -104,6 +119,9 @@ __all__ = [
     "estimate_nfl_showdown_ownership",
     "NFL_CLASSIC_OWNERSHIP_MODEL_VERSION",
     "NFL_SHOWDOWN_OWNERSHIP_MODEL_VERSION",
+    "OWNERSHIP_CALIBRATION_VERSION",
+    "OwnershipCalibrationReport",
+    "calibrate_estimated_ownership",
     "OpportunityAssessment",
     "apply_opportunity_risk",
     "apply_nfl_prop_role_signals",
@@ -111,7 +129,10 @@ __all__ = [
     "infer_cfb_week",
     "infer_cfb_team_names_from_file",
     "suggest_max_once_player_ids",
+    "recommended_cfb_maximum_fragile_players",
+    "recommended_cfb_minimum_projection_ratio",
     "suggest_player_exposure_limits",
+    "suggest_secondary_role_player_ids",
     "trusted_showdown_core_ids",
     "suggest_default_excluded_player_ids",
     "apply_projection_confidence",
@@ -125,6 +146,7 @@ __all__ = [
     "import_final_status_csv",
     "import_player_context_csv",
     "match_nflverse_player_context",
+    "match_ourlads_nfl_receiver_context",
     "match_cfb_depth_chart_context",
     "match_player_context",
     "merge_player_context_sources",

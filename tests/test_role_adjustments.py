@@ -2,12 +2,40 @@ from __future__ import annotations
 
 import unittest
 
-from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate
+from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate, Sport
 from dfs_optimizer.services.player_context import PlayerContext
 from dfs_optimizer.services.role_adjustments import apply_current_role_adjustments
 
 
 class CurrentRoleAdjustmentTests(unittest.TestCase):
+    def test_cfb_reserve_depth_role_reduces_median_and_range(self) -> None:
+        player = Player(
+            "reserve", "Listed Reserve", Position.WR, (Position.WR,),
+            5200, "UCLA", "USC", "UCLA@USC", platform_average=11,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,),
+            "DKSalaries.csv", Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 12, platform_id=player.platform_id,
+            floor=5, ceiling=24, p10=2, p25=5, p75=18, p90=24,
+            bust_probability=.25,
+        )
+        context = PlayerContext(
+            player.platform_id, 99, None, None, None,
+            expected_role="limited", role_note="Listed under Ourlads reserves",
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate, (projection,), (context,)
+        )
+
+        self.assertAlmostEqual(adjusted[0].projected_points, 5.4)
+        self.assertAlmostEqual(adjusted[0].ceiling, 10.8)
+        self.assertGreaterEqual(adjusted[0].bust_probability, .60)
+        self.assertIn("Ourlads reserves", audit[0].reason)
+
     def test_promotes_replacement_qb_when_qb1_is_out(self) -> None:
         players = (
             Player(
@@ -48,12 +76,64 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
         )
 
         by_id = {item.platform_id: item for item in adjusted}
-        self.assertEqual(by_id["qb2"].projected_points, 14)
-        self.assertEqual(by_id["qb2"].floor, 7)
-        self.assertEqual(by_id["qb2"].ceiling, 21)
+        self.assertEqual(by_id["qb2"].projected_points, 13)
+        self.assertEqual(by_id["qb2"].floor, 3.25)
+        self.assertEqual(by_id["qb2"].ceiling, 19.5)
+        self.assertGreaterEqual(by_id["qb2"].bust_probability, .40)
         self.assertEqual(by_id["qb3"].projected_points, 2)
         self.assertEqual(len(audit), 1)
         self.assertIn("replacement QB", audit[0].reason)
+
+    def test_detects_replacement_after_depth_chart_reorders_and_boosts_dst(self) -> None:
+        players = (
+            Player(
+                "former-qb1", "Unavailable starter", Position.QB, (Position.QB,),
+                9400, "MIN", "BUF", "BUF@MIN", platform_average=12.8,
+                status="OUT",
+            ),
+            Player(
+                "replacement", "Replacement", Position.QB, (Position.QB,),
+                9000, "MIN", "BUF", "BUF@MIN", platform_average=12.8,
+            ),
+            Player(
+                "dst", "Bills", Position.DST, (Position.DST,),
+                5000, "BUF", "MIN", "BUF@MIN",
+            ),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, players, "test"
+        )
+        projections = (
+            Projection(
+                "Replacement", "MIN", 14.5, platform_id="replacement",
+                floor=10, ceiling=25, p10=7, p25=11, p75=18, p90=26,
+                bust_probability=.10,
+            ),
+            Projection(
+                "Bills", "BUF", 6, platform_id="dst", floor=2, ceiling=14,
+                p75=9, p90=15, bust_probability=.30,
+            ),
+        )
+        contexts = (
+            # The live feed has promoted the replacement and moved the injured
+            # former starter down the chart.
+            PlayerContext("former-qb1", 2, "OUT", None, False),
+            PlayerContext("replacement", 1, None, None, True),
+            PlayerContext("dst", 1, None, None, True),
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate, projections, contexts
+        )
+
+        by_id = {item.platform_id: item for item in adjusted}
+        self.assertAlmostEqual(by_id["replacement"].projected_points, 13.05)
+        self.assertGreaterEqual(by_id["replacement"].bust_probability, .35)
+        self.assertAlmostEqual(by_id["dst"].projected_points, 6.9)
+        self.assertAlmostEqual(by_id["dst"].ceiling, 16.8)
+        reasons = " ".join(item.reason for item in audit)
+        self.assertIn("Unavailable starter", reasons)
+        self.assertIn("opponent is starting a replacement quarterback", reasons)
 
     def test_reduces_backup_tight_end_behind_active_te1(self) -> None:
         players = (
@@ -262,10 +342,32 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
             slate, (projection,), contexts
         )
 
-        self.assertAlmostEqual(adjusted[0].projected_points, 13.2)
-        self.assertAlmostEqual(adjusted[0].ceiling, 26.4)
+        self.assertAlmostEqual(adjusted[0].projected_points, 17.6)
+        self.assertAlmostEqual(adjusted[0].ceiling, 35.2)
         self.assertEqual(len(audit), 1)
         self.assertIn("starter guardrail", audit[0].reason)
+
+    def test_starter_guardrail_does_not_overinflate_noisy_ceiling(self) -> None:
+        player = Player(
+            "qb1", "New starter", Position.QB, (Position.QB,),
+            4500, "ARI", "SEA", "ARI@SEA", platform_average=19.5,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test"
+        )
+        projection = Projection(
+            player.name, player.team, 5.0, platform_id=player.platform_id,
+            floor=1.0, ceiling=18.0, p10=0.5, p25=2.0, p75=14.0, p90=18.0,
+        )
+
+        adjusted, _ = apply_current_role_adjustments(
+            slate, (projection,),
+            (PlayerContext("qb1", 1, None, None, True),),
+        )
+
+        self.assertAlmostEqual(adjusted[0].projected_points, 15.6)
+        self.assertAlmostEqual(adjusted[0].ceiling, 35.1)
+        self.assertAlmostEqual(adjusted[0].p75, 15.6 * 1.65)
 
     def test_guardrail_does_not_raise_backup_or_questionable_player(self) -> None:
         players = (

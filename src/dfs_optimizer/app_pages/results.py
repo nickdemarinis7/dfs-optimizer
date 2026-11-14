@@ -19,6 +19,7 @@ from dfs_optimizer.app_ui import (
 from dfs_optimizer.exporters import lineups_csv_text, merge_lineups_into_template
 from dfs_optimizer.models import ContestFormat, Platform, Position, Sport
 from dfs_optimizer.services.portfolio import analyze_portfolio
+from dfs_optimizer.services.duplication import estimate_lineup_duplication_risk
 from dfs_optimizer.services.preflight import preflight_lineups
 from dfs_optimizer.services.run_archive import build_run_archive
 from dfs_optimizer.services import scenarios as _scenarios
@@ -30,6 +31,7 @@ if "script_type" not in getattr(
 
     _scenarios = reload(_scenarios)
 simulate_lineups = _scenarios.simulate_lineups
+FINAL_REVIEW_SIMULATIONS = _scenarios.FINAL_REVIEW_SIMULATIONS
 from dfs_optimizer.services.submissions import (
     compare_submitted_rosters,
     import_submitted_rosters,
@@ -174,10 +176,21 @@ if cfb_confirmation_stale:
         "Return to Build, recheck final statuses and quarterbacks, then regenerate.",
         icon=":material/update:",
     )
+strategy_relaxed = bool(
+    st.session_state.get("lineup_settings", {}).get("constraints_relaxed")
+)
 if blocking:
     st.error(
         "Action required before download. Review the pre-submit findings below.",
         icon=":material/report:",
+    )
+elif strategy_relaxed:
+    st.warning(
+        f"Legal portfolio · {len(lineups)} lineup"
+        f"{'s' if len(lineups) != 1 else ''} passed the blocking checks, "
+        "but the optimizer used a documented strategy fallback. Review the "
+        "notice and constructions before submission.",
+        icon=":material/info:",
     )
 else:
     st.success(
@@ -203,9 +216,14 @@ selected_number = st.segmented_control(
 lineup = lineups[selected_number - 1]
 scenario_analysis = st.session_state.get("scenario_analysis", ())
 if len(scenario_analysis) != len(lineups):
-    scenario_analysis = simulate_lineups(lineups)
+    scenario_analysis = simulate_lineups(
+        lineups, simulations=FINAL_REVIEW_SIMULATIONS
+    )
     st.session_state["scenario_analysis"] = scenario_analysis
 lineup_scenario = scenario_analysis[selected_number - 1]
+duplication_risk = estimate_lineup_duplication_risk(
+    lineup, slate.platform, slate.contest_format
+)
 role = (
     "Ceiling"
     if selected_number == st.session_state.get("lineup_settings", {}).get("ceiling_lineup_number")
@@ -236,6 +254,15 @@ with st.container(border=True):
             "this generated portfolio. It is not a contest win probability."
         ),
     )
+    st.caption(
+        "Duplication pressure · "
+        f"{duplication_risk.tier} ({duplication_risk.score:.0f}/100)"
+        + (
+            f" · {duplication_risk.average_ownership:.1f}% average estimated ownership"
+            if duplication_risk.average_ownership is not None else ""
+        )
+        + " · relative construction proxy, not an expected duplicate count"
+    )
     st.dataframe(pd.DataFrame([{
         "Slot": _display_slot(entry.slot, slate.platform, slate.sport),
         "Player": entry.player.name,
@@ -250,6 +277,33 @@ with st.container(border=True):
         },
         width="stretch", hide_index=True,
     )
+    if slate.sport == Sport.CFB and slate.contest_format == ContestFormat.CLASSIC:
+        fragile_names = set(
+            st.session_state.get("lineup_settings", {}).get(
+                "cfb_fragile_players", ()
+            )
+        )
+        ownership = [
+            entry.projection.projected_ownership
+            for entry in lineup.entries
+            if entry.projection.projected_ownership is not None
+        ]
+        risk_metrics = st.columns(3)
+        risk_metrics[0].metric(
+            "Est. average ownership",
+            f"{sum(ownership) / len(ownership):.1f}%" if ownership else "—",
+            help="Free slate-relative estimate, not reported contest ownership.",
+        )
+        risk_metrics[1].metric(
+            "Low-owned plays",
+            sum(value < 5 for value in ownership),
+            help="Players estimated below 5% ownership.",
+        )
+        risk_metrics[2].metric(
+            "Fragile roles",
+            sum(entry.player.name in fragile_names for entry in lineup.entries),
+            help="Players with unstable recent workload, a low floor, or elevated bust risk.",
+        )
 
 with st.container(border=True):
     section_intro(
@@ -354,8 +408,9 @@ if candidate_diagnostics:
             )
 
 optional_label("Optional portfolio analysis")
-exposure_tab, simulation_tab = st.tabs([
+exposure_tab, duplication_tab, simulation_tab = st.tabs([
     ":material/donut_large: Exposure",
+    ":material/group_work: Duplication",
     ":material/casino: Simulations",
 ])
 with exposure_tab:
@@ -377,6 +432,39 @@ with exposure_tab:
         ]),
         width="stretch",
         hide_index=True,
+    )
+with duplication_tab:
+    st.caption(
+        "Duplication pressure combines estimated player ownership and unused salary. "
+        "Use it to compare your own lineups; it is not a predicted duplicate count."
+    )
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Lineup": number,
+                "Pressure": risk.tier,
+                "Score": risk.score,
+                "Average ownership": risk.average_ownership,
+                "Low-owned players": risk.low_owned_players,
+                "Unused salary": risk.salary_remaining,
+            }
+            for number, risk in (
+                (
+                    number,
+                    estimate_lineup_duplication_risk(
+                        candidate, slate.platform, slate.contest_format
+                    ),
+                )
+                for number, candidate in enumerate(lineups, 1)
+            )
+        ]),
+        column_config={
+            "Score": st.column_config.ProgressColumn(min_value=0, max_value=100),
+            "Average ownership": st.column_config.NumberColumn(format="%.1f%%"),
+            "Unused salary": st.column_config.NumberColumn(format="$%d"),
+        },
+        hide_index=True,
+        width="stretch",
     )
 with simulation_tab:
     st.caption(

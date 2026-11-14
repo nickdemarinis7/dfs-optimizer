@@ -37,6 +37,17 @@ def restore_run_session(state: MutableMapping, record: RunRecord) -> None:
     state["player_context_error"] = None
     state["player_context_built_at"] = context_inputs.checked_at
     state["player_context_attempted"] = bool(context_inputs.player_context)
+    # Live feeds are not archived inputs and may belong to the previously open
+    # slate. Force a fresh, slate-scoped attempt after restoring a run.
+    for key in (
+        "automatic_context_key", "automatic_news_key", "automatic_props_key",
+        "player_context_last_attempted_at", "nfl_news_last_attempted_at",
+        "nfl_props_last_attempted_at", "nfl_news_candidates",
+        "nfl_news_checked_at", "nfl_news_snapshot", "nfl_news_error",
+        "nfl_prop_consensus", "nfl_prop_checked_at",
+        "nfl_prop_credits_remaining", "nfl_props_error",
+    ):
+        state.pop(key, None)
     final_content = context_inputs.final_status_content
     if final_content:
         state["final_status_context"] = restored_final_status

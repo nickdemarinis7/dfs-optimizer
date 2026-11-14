@@ -72,13 +72,22 @@ class RunHistoryTests(unittest.TestCase):
             self.assertEqual(len(restored_lineups), 1)
             self.assertEqual(settings["lineups"], 1)
 
-            state = {"submission_snapshot": b"old", "current_config_key": "old"}
+            state = {
+                "submission_snapshot": b"old",
+                "current_config_key": "old",
+                "automatic_props_key": ("old-slate", "single_game"),
+                "nfl_prop_consensus": ("stale prop",),
+                "nfl_news_candidates": ("stale news",),
+            }
             restore_run_session(state, imported)
             self.assertEqual(state["current_run_id"], "portable-run")
             self.assertEqual(len(state["lineups"]), 1)
             self.assertEqual(state["base_projections"], state["projections"])
             self.assertIsNone(state["submission_snapshot"])
             self.assertIsNone(state["current_config_key"])
+            self.assertNotIn("automatic_props_key", state)
+            self.assertNotIn("nfl_prop_consensus", state)
+            self.assertNotIn("nfl_news_candidates", state)
 
     def test_rejects_tampered_import_without_saving_it(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)

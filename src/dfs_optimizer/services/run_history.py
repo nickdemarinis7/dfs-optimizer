@@ -248,6 +248,7 @@ def load_run_context_inputs(record: RunRecord) -> RunContextInputs:
         expected_role=item.get("expected_role"),
         role_note=item.get("role_note"),
         injury_reported=bool(item.get("injury_reported")),
+        alignment=item.get("alignment"),
     ) for item in payload.get("players", ()))
     return RunContextInputs(
         contexts, payload.get("source"), checked_at, final_status_content

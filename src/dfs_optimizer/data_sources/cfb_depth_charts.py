@@ -26,6 +26,7 @@ class CFBDepthChartEntry:
     position: str
     depth: int
     reserve: bool = False
+    alignment: str | None = None
 
 
 class _AnchorParser(HTMLParser):
@@ -146,6 +147,12 @@ def parse_cfb_depth_chart(
             continue
         raw_position = str(row[0]["text"]).strip().upper()
         position = "WR" if raw_position.startswith("WR") else raw_position
+        alignment = {
+            "WR-X": "X",
+            "WR-Z": "Z",
+            "WR-SL": "SLOT",
+            "WR-SLOT": "SLOT",
+        }.get(raw_position)
         reserve = position == "RES"
         if position not in {"QB", "RB", "WR", "TE", "RES"}:
             continue
@@ -158,7 +165,9 @@ def parse_cfb_depth_chart(
             current = entries.get(key)
             if current is None or depth < current.depth:
                 entries[key] = CFBDepthChartEntry(
-                    team.upper(), name, position, depth, reserve=reserve
+                    team.upper(), name, position, depth,
+                    reserve=reserve,
+                    alignment=alignment,
                 )
     return tuple(entries.values())
 

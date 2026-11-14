@@ -1,11 +1,63 @@
 from __future__ import annotations
 
-from dfs_optimizer.models import ContestFormat, Position, Projection, Slate, Sport
+from dfs_optimizer.models import ContestFormat, Platform, Position, Projection, Slate, Sport
 from .player_context import PlayerContext
 from .opportunity import apply_opportunity_risk
 
 
 UNAVAILABLE_STATUSES = frozenset({"IR", "O", "OUT"})
+
+
+def recommended_cfb_maximum_fragile_players(platform: Platform) -> int:
+    """Return a GPP-appropriate volatility allowance for CFB Classic.
+
+    Fragile is an exposure signal, not an unavailable-player designation. The
+    Week 10 top-one-percent fields averaged 3.77 such players on DraftKings and
+    1.54 on FanDuel; a universal one-player limit excluded nearly every strong
+    DK construction and more than half of the strongest FD constructions.
+    """
+    return 4 if platform == Platform.DRAFTKINGS else 2
+
+
+def recommended_cfb_minimum_projection_ratio(
+    platform: Platform, lineup_count: int,
+) -> float:
+    """Protect median quality without excluding ceiling-driven CFB lineups."""
+    if lineup_count == 2:
+        # FD's Week 10 top-one-percent median was about 70% of the optimizer's
+        # maximum median projection, while its modeled ceilings remained viable.
+        return .70 if platform == Platform.FANDUEL else .85
+    if lineup_count == 3:
+        return .75
+    return 0
+
+
+def suggest_secondary_role_player_ids(
+    slate: Slate,
+    contexts: tuple[PlayerContext, ...],
+) -> frozenset[str]:
+    """Identify current depth roles that can compound risk within one lineup.
+
+    WR2 is a normal starting role in modern offenses. RB2 and TE2 are more
+    commonly contingent roles, while WR3+ is more package-dependent. Explicit
+    expanded-role news is the escape hatch for a genuine pre-lock promotion.
+    """
+    if slate.sport != Sport.NFL or slate.contest_format != ContestFormat.CLASSIC:
+        return frozenset()
+    context_by_id = {item.platform_id: item for item in contexts}
+    result = set()
+    for player in slate.players:
+        context = context_by_id.get(player.platform_id)
+        if context is None or context.depth_chart_position is None:
+            continue
+        if (context.expected_role or "").strip().casefold() == "expanded":
+            continue
+        depth = context.depth_chart_position
+        if (
+            player.primary_position in {Position.RB, Position.TE} and depth >= 2
+        ) or (player.primary_position == Position.WR and depth >= 3):
+            result.add(player.platform_id)
+    return frozenset(result)
 
 
 def trusted_showdown_core_ids(
@@ -45,6 +97,18 @@ def trusted_showdown_core_ids(
         ):
             continue
         context = context_by_id.get(player_id)
+        status = (
+            (context.injury_status if context else None) or player.status or ""
+        ).strip().upper()
+        practice = (
+            (context.practice_participation if context else None) or ""
+        ).strip().upper()
+        # These players may remain selectable, but uncertainty this close to
+        # lock must never be used to justify a three-of-three exposure override.
+        if status in {"Q", "QUESTIONABLE", "D", "DOUBTFUL", "O", "OUT", "IR"}:
+            continue
+        if practice in {"DNP", "DID NOT PARTICIPATE"}:
+            continue
         expected_role = (
             (context.expected_role or "").strip().casefold()
             if context else ""
@@ -118,6 +182,38 @@ def suggest_player_exposure_limits(
                 limit = min(limit or 1.0, .34)
             if limit is not None:
                 limits[item.platform_id] = limit
+        context_by_id = {item.platform_id: item for item in contexts}
+        for player in slate.players:
+            if player.primary_position not in {Position.RB, Position.WR, Position.TE}:
+                continue
+            context = context_by_id.get(player.platform_id)
+            if context is None:
+                continue
+            status = (
+                context.injury_status or player.status or ""
+            ).strip().upper()
+            expected_role = (context.expected_role or "").strip().casefold()
+            practice = (context.practice_participation or "").strip().upper()
+            expanded_and_full = expected_role == "expanded" and practice in {
+                "FP", "FULL", "FULL PARTICIPATION", "FULL PARTICIPATION IN PRACTICE",
+            }
+            depth = context.depth_chart_position
+            context_limit = None
+            if status in {"D", "DOUBTFUL"}:
+                context_limit = .25
+            elif status in {"Q", "QUESTIONABLE"} and not expanded_and_full:
+                context_limit = .34
+            if (
+                player.primary_position == Position.RB
+                and depth is not None
+                and depth >= 2
+                and expected_role != "expanded"
+            ):
+                context_limit = min(context_limit or 1.0, .50)
+            if context_limit is not None:
+                limits[player.platform_id] = min(
+                    limits.get(player.platform_id, 1.0), context_limit
+                )
         return limits
     if slate.sport != Sport.CFB:
         return {}
@@ -140,15 +236,36 @@ def suggest_player_exposure_limits(
             (context.injury_status if context else None) or player.status or ""
         ).strip().upper()
         depth = context.depth_chart_position if context else None
+        expected_role = (
+            (context.expected_role or "").strip().casefold() if context else ""
+        )
+        practice = (
+            (context.practice_participation or "").strip().upper()
+            if context else ""
+        )
+        expanded_and_full = expected_role == "expanded" and practice in {
+            "FP", "FULL", "FULL PARTICIPATION", "FULL PARTICIPATION IN PRACTICE",
+        }
         limit: float | None = None
         if status in {"DOUBTFUL", "D"} or (depth is not None and depth >= 3):
             limit = .25
-        elif status in {"QUESTIONABLE", "Q"} or (
+        elif (status in {"QUESTIONABLE", "Q"} and not expanded_and_full) or (
             player.primary_position == Position.TE
             and depth is not None
             and depth >= 2
         ):
             limit = .34
+        if (
+            player.primary_position == Position.RB
+            and depth is not None
+            and depth >= 2
+            and expected_role != "expanded"
+        ):
+            # A productive RB2 can be excellent tournament value, but old
+            # production alone cannot justify full-portfolio exposure while a
+            # healthy RB1 remains ahead of him. Explicit expanded-role news is
+            # the escape hatch for a real pre-lock hierarchy change.
+            limit = min(limit or 1, .50)
         if (projection.bust_probability or 0) >= .55:
             limit = min(limit or 1, .34)
         elif (projection.bust_probability or 0) >= .44:
@@ -318,6 +435,29 @@ def suggest_default_excluded_player_ids(
             not in {"expanded", "normal"}
         )
 
+    # Salary files can retain players who are only associated with a team in
+    # Sleeper (including practice-squad players). In Classic, stale historical
+    # production can make those players look like viable salary relief. Treat
+    # a sub-10-point skill player as unavailable when every current-role signal
+    # is absent: no depth rank, no injury/practice report, no recent opportunity
+    # stability, and no explicit normal/expanded role confirmation.
+    unverified_classic_reserves: set[str] = set()
+    if slate.sport == Sport.NFL and slate.contest_format == ContestFormat.CLASSIC:
+        unverified_classic_reserves.update(
+            player.platform_id
+            for player in slate.players
+            if player.primary_position in {Position.RB, Position.WR, Position.TE}
+            and (projection := by_id.get(player.platform_id)) is not None
+            and projection.projected_points < 10
+            and projection.opportunity_stability is None
+            and (context := context_by_id.get(player.platform_id)) is not None
+            and context.depth_chart_position is None
+            and not context.injury_reported
+            and not (context.practice_participation or "").strip()
+            and (context.expected_role or "").strip().casefold()
+            not in {"expanded", "normal"}
+        )
+
     # When two kickers from the same team appear in a salary file, current
     # injury/practice reporting is a useful game-week roster confirmation.
     # Exclude the unconfirmed alternative rather than allowing old kicking
@@ -365,6 +505,7 @@ def suggest_default_excluded_player_ids(
         | backups
         | extreme_showdown_punts
         | unverified_showdown_reserves
+        | unverified_classic_reserves
         | unconfirmed_kickers
         | cfb_reserves
     )

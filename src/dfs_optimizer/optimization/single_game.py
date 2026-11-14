@@ -9,10 +9,12 @@ from dfs_optimizer.rules import SingleGameRules, single_game_rules_for
 from .classic import LineupOptimizationError
 
 
-# Three of the first six verified DK/FD Showdown winners used either two
-# kickers or a kicker/defense pairing. One remains a useful user-selected
-# constraint, but it is too restrictive as the tournament default.
-DEFAULT_SHOWDOWN_MAX_KICKERS_AND_DEFENSES = 2
+# Specialist-heavy builds are a recurring tournament construction rather than
+# a one-slate anomaly. The Week 9 BUF/MIN winner used both kickers and a
+# defense, while the verified top-one-percent bands averaged 2.5 DK and 3.0 FD
+# kickers/defenses. This is a ceiling, not a requirement: permitting three
+# keeps those builds in the candidate set without forcing them.
+DEFAULT_SHOWDOWN_MAX_KICKERS_AND_DEFENSES = 3
 # Both DK and FD Week 7 winners used 5-1 builds, and the verified top-one-percent
 # bands averaged well above four players from their most-used team. Keep 4-2
 # available as an expert choice without making it the tournament default.
@@ -54,11 +56,15 @@ class SingleGameOptimizationSettings:
     minimum_player_projection: float = 0.0
     maximum_players_per_team: int | None = None
     maximum_kickers_and_defenses: int | None = None
+    minimum_kickers_and_defenses: int = 0
+    minimum_salary_remaining: int = 0
     maximum_dst_opponents: int | None = None
     require_multiplier_receiver_qb: bool = False
     ceiling_weight: float = 0.0
     ownership_penalty: float = 0.0
     bust_probability_penalty: float = 0.0
+    locked_player_ids: frozenset[str] = frozenset()
+    required_portfolio_player_ids: frozenset[str] = frozenset()
     excluded_player_ids: frozenset[str] = frozenset()
     limited_player_ids: frozenset[str] = frozenset()
     player_exposure_limits: tuple[tuple[str, float], ...] = ()
@@ -83,6 +89,15 @@ class SingleGameOptimizationSettings:
             raise ValueError("maximum_players_per_team must be positive")
         if self.maximum_kickers_and_defenses is not None and self.maximum_kickers_and_defenses < 0:
             raise ValueError("maximum_kickers_and_defenses cannot be negative")
+        if self.minimum_kickers_and_defenses < 0:
+            raise ValueError("minimum_kickers_and_defenses cannot be negative")
+        if (
+            self.maximum_kickers_and_defenses is not None
+            and self.minimum_kickers_and_defenses > self.maximum_kickers_and_defenses
+        ):
+            raise ValueError("minimum kickers and defenses cannot exceed maximum")
+        if self.minimum_salary_remaining < 0:
+            raise ValueError("minimum_salary_remaining cannot be negative")
         if self.maximum_dst_opponents is not None and self.maximum_dst_opponents < 0:
             raise ValueError("maximum_dst_opponents cannot be negative")
         if not 0 <= self.ceiling_weight <= 1:
@@ -91,6 +106,10 @@ class SingleGameOptimizationSettings:
             raise ValueError("ownership_penalty cannot be negative")
         if self.bust_probability_penalty < 0:
             raise ValueError("bust_probability_penalty cannot be negative")
+        if self.locked_player_ids & self.excluded_player_ids:
+            raise ValueError("locked players cannot also be excluded")
+        if self.required_portfolio_player_ids & self.excluded_player_ids:
+            raise ValueError("portfolio-required players cannot also be excluded")
         exposure_ids = [player_id for player_id, _ in self.player_exposure_limits]
         if len(exposure_ids) != len(set(exposure_ids)):
             raise ValueError("player exposure limits cannot contain duplicate player ids")
@@ -134,7 +153,10 @@ def generate_single_game_lineups(
     for lineup_index in range(count):
         excluded = frozenset(
             key for key, value in player_counts.items()
-            if value >= max_player
+            if (
+                key not in base_settings.locked_player_ids
+                and value >= max_player
+            )
             or (key in base_settings.limited_player_ids and value >= 1)
             or (
                 key in player_exposure_limits
@@ -146,8 +168,20 @@ def generate_single_game_lineups(
         multiplier_excluded = frozenset(key for key, value in multiplier_counts.items() if value >= max_multiplier)
         previous = tuple(frozenset(entry.player.platform_id for entry in lineup.entries) for lineup in lineups)
         try:
+            missing_required = base_settings.required_portfolio_player_ids - {
+                entry.player.platform_id
+                for lineup in lineups
+                for entry in lineup.entries
+            }
             iteration_settings = replace(
                 base_settings,
+                # Portfolio requirements differ from a normal lock: they are
+                # forced only into the last build when earlier lineups did not
+                # already provide exposure.
+                locked_player_ids=(
+                    base_settings.locked_player_ids | missing_required
+                    if lineup_index == count - 1 else base_settings.locked_player_ids
+                ),
                 ceiling_weight=(
                     lineup_ceiling_weights[lineup_index]
                     if lineup_ceiling_weights is not None
@@ -172,9 +206,10 @@ def generate_single_game_3max_portfolio(
     settings: SingleGameOptimizationSettings,
     minimum_unique_players: int = 2,
     candidate_count: int = 24,
-    maximum_median_spread: float = 30.0,
+    maximum_median_spread: float = 15.0,
     minimum_p90_ratio: float = .80,
     universal_core_player_ids: frozenset[str] = frozenset(),
+    special_teams_settings: SingleGameOptimizationSettings | None = None,
 ) -> tuple[OptimizedSingleGameLineup, ...]:
     """Select two balanced builds and one highest-ceiling build jointly."""
     if not 0 < minimum_p90_ratio <= 1:
@@ -182,7 +217,11 @@ def generate_single_game_3max_portfolio(
     balanced_settings = replace(settings, ceiling_weight=0.30)
     ceiling_settings = replace(settings, ceiling_weight=0.70)
     candidates_by_key = {}
-    for candidate_settings in (balanced_settings, ceiling_settings):
+    special_candidate_keys: set[tuple[str, frozenset[str]]] = set()
+    candidate_settings_options = (balanced_settings, ceiling_settings) + (
+        (special_teams_settings,) if special_teams_settings is not None else ()
+    )
+    for candidate_settings in candidate_settings_options:
         unrestricted_settings = replace(
             candidate_settings, limited_player_ids=frozenset()
         )
@@ -200,6 +239,8 @@ def generate_single_game_3max_portfolio(
                 frozenset(entry.player.platform_id for entry in lineup.entries),
             )
             candidates_by_key.setdefault(key, lineup)
+            if candidate_settings is special_teams_settings:
+                special_candidate_keys.add(key)
         # Sequential candidate generation tends to spend every elite player in
         # the same early lineups. Add the best build for each eligible Captain
         # so the joint solver can distribute the core across three genuinely
@@ -242,6 +283,32 @@ def generate_single_game_3max_portfolio(
                     frozenset(entry.player.platform_id for entry in lineup.entries),
                 )
                 candidates_by_key.setdefault(key, lineup)
+                if candidate_settings is special_teams_settings:
+                    special_candidate_keys.add(key)
+    # A requested one-of-portfolio player can be absent from the ordinary
+    # sequential seed pool even though a valid construction exists. Seed one
+    # explicitly required candidate before pruning candidates by Captain.
+    for player_id in settings.required_portfolio_player_ids:
+        try:
+            lineup = _optimize_single_game_lineup(
+                slate,
+                projection_matches,
+                None,
+                (),
+                frozenset(),
+                frozenset(),
+                settings=replace(
+                    balanced_settings,
+                    locked_player_ids=settings.locked_player_ids | {player_id},
+                ),
+            )
+        except LineupOptimizationError:
+            continue
+        key = (
+            lineup.entries[0].player.platform_id,
+            frozenset(entry.player.platform_id for entry in lineup.entries),
+        )
+        candidates_by_key.setdefault(key, lineup)
     # The Captain-specific search can produce several nearly identical variants
     # for every player. Feeding all of them into the joint model creates a
     # quadratic number of overlap variables and can exhaust the solver limit
@@ -263,6 +330,12 @@ def generate_single_game_3max_portfolio(
             for entry in lineup.entries
         )
 
+    # FanDuel's six-player roster needs 18 total appearances across a three-entry
+    # portfolio. Keeping only five variants per MVP can leave the joint solver
+    # with many individually strong lineups but no compatible trio under a
+    # two-of-three exposure cap. Preserve more FanDuel variants; this expands
+    # the search space without relaxing any lineup or portfolio constraint.
+    variants_per_multiplier = 10 if slate.platform.value == "fanduel" else 5
     candidates = tuple(
         lineup
         for captain_id in sorted(candidates_by_captain)
@@ -270,12 +343,24 @@ def generate_single_game_3max_portfolio(
             candidates_by_captain[captain_id],
             key=seed_score,
             reverse=True,
-        )[:5]
+        )[:variants_per_multiplier]
     )
+    special_candidate_indexes = [
+        index for index, lineup in enumerate(candidates)
+        if (
+            lineup.entries[0].player.platform_id,
+            frozenset(entry.player.platform_id for entry in lineup.entries),
+        ) in special_candidate_keys
+    ]
     if len(candidates) < 3:
         raise LineupOptimizationError("not enough Showdown candidates for a 3-max portfolio")
-    from dfs_optimizer.services.scenarios import simulate_lineups
-    scenario_analysis = simulate_lineups(candidates, simulations=750)
+    from dfs_optimizer.services.scenarios import (
+        PORTFOLIO_SELECTION_SIMULATIONS,
+        simulate_lineups,
+    )
+    scenario_analysis = simulate_lineups(
+        candidates, simulations=PORTFOLIO_SELECTION_SIMULATIONS
+    )
     minimum_candidate_p90 = (
         max(item.p90 for item in scenario_analysis) * minimum_p90_ratio
     )
@@ -299,6 +384,30 @@ def generate_single_game_3max_portfolio(
             model.add(chosen == 0)
     model.add(sum(balanced) == 2)
     model.add(sum(ceiling) == 1)
+    qualifying_special_indexes = [
+        i for i in special_candidate_indexes
+        if scenario_analysis[i].p90 >= minimum_candidate_p90
+    ]
+    if qualifying_special_indexes:
+        model.add(sum(selected[i] for i in qualifying_special_indexes) >= 1)
+    special_script_indexes = [
+        i for i, analysis in enumerate(scenario_analysis)
+        if analysis.script_type == "low_scoring_special_teams"
+    ]
+    if special_script_indexes:
+        # Preserve one special-teams path without letting the same narrow game
+        # script consume most of a three-entry portfolio.
+        model.add(sum(selected[i] for i in special_script_indexes) <= 1)
+
+    for player_id in settings.required_portfolio_player_ids:
+        containing = [
+            selected[i] for i, ids in enumerate(player_sets) if player_id in ids
+        ]
+        if not containing:
+            raise LineupOptimizationError(
+                "no Showdown candidate contains a required portfolio player"
+            )
+        model.add(sum(containing) >= 1)
 
     # A three-entry tournament portfolio should represent a genuine receiver
     # eruption when the slate offers one. Require one WR/TE Captain from the
@@ -329,6 +438,7 @@ def generate_single_game_3max_portfolio(
         appearance_limit = (
             1
             if player_id in settings.limited_player_ids
+            else 3 if player_id in settings.locked_player_ids
             else 3 if player_id in universal_core_player_ids else 2
         )
         model.add(sum(
@@ -415,6 +525,13 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
     )
     if len(players) < rules.lineup_size:
         raise LineupOptimizationError(f"only {len(players)} single-game players have projections; at least {rules.lineup_size} are required")
+    eligible_player_ids = {player.platform_id for player in players}
+    missing_locks = settings.locked_player_ids - eligible_player_ids
+    if missing_locks:
+        raise LineupOptimizationError(
+            "locked single-game players are not eligible for this slate: "
+            + ", ".join(sorted(missing_locks))
+        )
     model = cp_model.CpModel()
     multiplier = [model.new_bool_var(f"multiplier_{i}") for i in range(len(players))]
     flex = [model.new_bool_var(f"flex_{i}") for i in range(len(players))]
@@ -422,6 +539,8 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
     model.add(sum(flex) == rules.flex_slots)
     for i in range(len(players)):
         model.add(multiplier[i] + flex[i] <= 1)
+        if players[i].platform_id in settings.locked_player_ids:
+            model.add(multiplier[i] + flex[i] == 1)
         if players[i].platform_id in excluded:
             model.add(multiplier[i] + flex[i] == 0)
         if players[i].platform_id in multiplier_excluded:
@@ -444,7 +563,7 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
             model.add(multiplier[i] == 0)
     for previous in previous_lineups:
         model.add(sum(multiplier[i] + flex[i] for i, player in enumerate(players) if player.platform_id in previous) <= rules.lineup_size - minimum_unique)
-    model.add(sum((players[i].multiplier_salary or 0) * multiplier[i] + players[i].salary * flex[i] for i in range(len(players))) <= rules.salary_cap)
+    model.add(sum((players[i].multiplier_salary or 0) * multiplier[i] + players[i].salary * flex[i] for i in range(len(players))) <= rules.salary_cap - settings.minimum_salary_remaining)
     used_teams = []
     for team in sorted({p.team for p in players}):
         used = model.new_bool_var(f"team_{team}")
@@ -470,6 +589,12 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
             for i, player in enumerate(players)
             if player.primary_position in {Position.K, Position.DST}
         ) <= settings.maximum_kickers_and_defenses)
+    if settings.minimum_kickers_and_defenses:
+        model.add(sum(
+            multiplier[i] + flex[i]
+            for i, player in enumerate(players)
+            if player.primary_position in {Position.K, Position.DST}
+        ) >= settings.minimum_kickers_and_defenses)
     if settings.maximum_fragile_players is not None:
         model.add(sum(
             multiplier[i] + flex[i]

@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from dfs_optimizer.data_sources.nfl_props import NFLPropConsensus
-from dfs_optimizer.models import Platform, Position, Projection, Slate
+from dfs_optimizer.models import ContestFormat, Platform, Position, Projection, Slate
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +66,34 @@ def apply_nfl_prop_projection_signals(
             projection, prop_market_count=count, prop_coverage_checked=checked,
         )
         implied_points = _implied_non_touchdown_points(slate, player, signal)
+        if (
+            implied_points is not None
+            and slate.contest_format == ContestFormat.SINGLE_GAME
+        ):
+            # A complete volume + yardage pair is useful evidence that a cheap
+            # player owns a real role even when the market median does not beat
+            # our projection. Preserve the median, but modestly strengthen the
+            # upper tail used by tournament construction.
+            confirmed_ceiling = min(
+                (projection.ceiling or projection.projected_points) * 1.10,
+                max(
+                    projection.ceiling or projection.projected_points,
+                    implied_points * 2.2,
+                ),
+            )
+            updated = replace(
+                updated,
+                ceiling=max(updated.ceiling or 0, confirmed_ceiling),
+                p90=max(
+                    updated.p90 or 0,
+                    min(confirmed_ceiling, (projection.p90 or projection.projected_points) * 1.08),
+                ),
+                opportunity_stability=max(updated.opportunity_stability or 0, .70),
+                bust_probability=(
+                    max(0, updated.bust_probability - .05)
+                    if updated.bust_probability is not None else None
+                ),
+            )
         if implied_points is not None and implied_points > projection.projected_points:
             target = min(
                 projection.projected_points * 1.20,

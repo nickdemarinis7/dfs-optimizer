@@ -56,9 +56,18 @@ from dfs_optimizer.services.projections import (
 from dfs_optimizer.services.ownership import (
     NFL_CLASSIC_OWNERSHIP_MODEL_VERSION,
     NFL_SHOWDOWN_OWNERSHIP_MODEL_VERSION,
+    OWNERSHIP_CALIBRATION_VERSION,
+    calibrate_estimated_ownership,
     estimate_nfl_ownership,
 )
+from dfs_optimizer.services.calibration import list_calibration_records
+from dfs_optimizer.services.duplication import DUPLICATION_MODEL_VERSION
 from dfs_optimizer.services.opportunity import apply_opportunity_risk
+from dfs_optimizer.services.defensive_matchups import (
+    apply_receiver_matchup_context,
+    build_cornerback_profiles,
+    defensive_matchup_snapshot,
+)
 try:
     from dfs_optimizer.services.props import apply_nfl_prop_projection_signals
 except ImportError:
@@ -78,6 +87,7 @@ from dfs_optimizer.data_sources.nfl_news import (
     fetch_nfl_news_candidates,
     nfl_news_snapshot,
 )
+from dfs_optimizer.data_sources.nfl_wr_cb_matchups import load_wr_cb_matchups
 from dfs_optimizer.services.role_adjustments import apply_current_role_adjustments
 from dfs_optimizer.services.player_context import (
     PlayerContext,
@@ -89,13 +99,17 @@ from dfs_optimizer.services.player_context import (
     player_context_csv_template,
     player_context_snapshot,
     summarize_prelock_context,
+    started_game_player_ids,
     verified_player_context_ids,
 )
 try:
     from dfs_optimizer.services.risk import (
+        recommended_cfb_maximum_fragile_players,
+        recommended_cfb_minimum_projection_ratio,
         suggest_default_excluded_player_ids,
         suggest_max_once_player_ids,
         suggest_player_exposure_limits,
+        suggest_secondary_role_player_ids,
         trusted_showdown_core_ids,
     )
 except ImportError:
@@ -106,24 +120,32 @@ except ImportError:
     from dfs_optimizer.services import risk as _risk
 
     _risk = reload(_risk)
+    recommended_cfb_maximum_fragile_players = _risk.recommended_cfb_maximum_fragile_players
+    recommended_cfb_minimum_projection_ratio = _risk.recommended_cfb_minimum_projection_ratio
     suggest_default_excluded_player_ids = _risk.suggest_default_excluded_player_ids
     suggest_max_once_player_ids = _risk.suggest_max_once_player_ids
     suggest_player_exposure_limits = _risk.suggest_player_exposure_limits
+    suggest_secondary_role_player_ids = _risk.suggest_secondary_role_player_ids
     trusted_showdown_core_ids = _risk.trusted_showdown_core_ids
 from dfs_optimizer.services.cfb_projections import (
     CFB_FORECAST_MODEL_VERSION,
+    CFB_OWNERSHIP_MODEL_VERSION,
+    estimate_cfb_ownership,
     historically_verified_cfb_player_ids,
     restore_verified_cfb_starters,
 )
 from dfs_optimizer.services.confidence import apply_projection_confidence
 from dfs_optimizer.services.weekly_context import (
     apply_coach_signals_to_player_context,
+    apply_inferred_news_signals_to_player_context,
     apply_live_weather,
     append_weekly_snapshot_history,
     build_weekly_context,
     coach_signal_csv_template,
     import_coach_signals,
+    infer_high_confidence_news_signals,
     load_practice_trajectories,
+    supports_showdown_special_teams_scenario,
     weekly_context_snapshot,
 )
 from dfs_optimizer.services.weekly_adjustments import apply_weekly_projection_context
@@ -138,6 +160,8 @@ if "script_type" not in getattr(
 
     _scenarios = reload(_scenarios)
 simulate_lineups = _scenarios.simulate_lineups
+FINAL_REVIEW_SIMULATIONS = _scenarios.FINAL_REVIEW_SIMULATIONS
+PORTFOLIO_SELECTION_SIMULATIONS = _scenarios.PORTFOLIO_SELECTION_SIMULATIONS
 try:
     from dfs_optimizer.services.run_archive import build_run_archive, save_run_archive
 except ImportError:
@@ -151,9 +175,24 @@ except ImportError:
     save_run_archive = _run_archive.save_run_archive
 
 
-@st.cache_data(ttl=30 * 60, max_entries=8, show_spinner=False)
+@st.cache_data(ttl=15 * 60, max_entries=8, show_spinner=False)
 def _current_nfl_news(slate):
     return fetch_nfl_news_candidates(slate)
+
+
+@st.cache_data(ttl=30 * 60, max_entries=16, show_spinner=False)
+def _current_nfl_props(api_key: str, teams: tuple[str, ...]):
+    return fetch_nfl_prop_consensus(api_key, teams=frozenset(teams))
+
+
+def _odds_api_key() -> str:
+    key = os.environ.get("THE_ODDS_API_KEY", "")
+    if key:
+        return key
+    try:
+        return str(st.secrets.get("THE_ODDS_API_KEY", ""))
+    except (FileNotFoundError, KeyError):
+        return ""
 
 
 slate = st.session_state.get("slate")
@@ -174,6 +213,197 @@ def context_age_minutes() -> float | None:
     if checked_at.tzinfo is None:
         checked_at = checked_at.replace(tzinfo=timezone.utc)
     return max(0.0, (datetime.now(timezone.utc) - checked_at).total_seconds() / 60)
+
+
+def attempt_age_minutes(key: str) -> float | None:
+    attempted_at = st.session_state.get(key)
+    if attempted_at is None:
+        return None
+    if attempted_at.tzinfo is None:
+        attempted_at = attempted_at.replace(tzinfo=timezone.utc)
+    return max(
+        0.0,
+        (datetime.now(timezone.utc) - attempted_at).total_seconds() / 60,
+    )
+
+
+def _merge_automatic_context(items) -> tuple[PlayerContext, ...]:
+    """Preserve manual workload reports and final statuses during auto-refresh."""
+    refreshed = tuple(items)
+    saved_reports = {
+        item.platform_id: item
+        for item in st.session_state.get("player_context", ())
+        if item.expected_role
+    }
+    refreshed = tuple(
+        replace(
+            item,
+            expected_role=saved_reports[item.platform_id].expected_role,
+            role_note=saved_reports[item.platform_id].role_note,
+        )
+        if item.platform_id in saved_reports else item
+        for item in refreshed
+    )
+    refreshed_ids = {item.platform_id for item in refreshed}
+    refreshed += tuple(
+        item for player_id, item in saved_reports.items()
+        if player_id not in refreshed_ids
+    )
+    return apply_final_status_overrides(
+        refreshed, tuple(st.session_state.get("final_status_context", ()))
+    )
+
+
+# Live inputs are part of loading a slate, not a separate user task. Refresh
+# once per slate and then every 30 minutes while the Build page remains open.
+if slate.sport == Sport.NFL:
+    automatic_key = (hash(slate), slate.contest_format.value)
+    previous_context_key = st.session_state.get("automatic_context_key")
+    if previous_context_key != automatic_key:
+        # Keep restored/manual context only when it belongs to this salary file.
+        # Never let context from a prior slate survive a failed network refresh.
+        slate_player_ids = {player.platform_id for player in slate.players}
+        st.session_state["player_context"] = tuple(
+            item for item in st.session_state.get("player_context", ())
+            if item.platform_id in slate_player_ids
+        )
+    if st.session_state.get("automatic_news_key") != automatic_key:
+        st.session_state["nfl_news_candidates"] = ()
+        st.session_state["automatic_news_role_signals"] = ()
+        st.session_state.pop("nfl_news_snapshot", None)
+        st.session_state.pop("nfl_news_checked_at", None)
+    if (
+        slate.contest_format != ContestFormat.SINGLE_GAME
+        or st.session_state.get("automatic_props_key") != automatic_key
+    ):
+        # Prop lines are event-specific. In particular, Showdown props must not
+        # be applied after the user switches to a Classic slate.
+        st.session_state["nfl_prop_consensus"] = ()
+        st.session_state.pop("nfl_prop_checked_at", None)
+        st.session_state.pop("nfl_prop_credits_remaining", None)
+
+    context_attempt_age = attempt_age_minutes("player_context_last_attempted_at")
+    context_needs_refresh = (
+        st.session_state.get("automatic_context_key") != automatic_key
+        or context_attempt_age is None
+        or context_attempt_age > 30
+    )
+    if context_needs_refresh:
+        st.session_state["automatic_context_key"] = automatic_key
+        st.session_state["player_context_last_attempted_at"] = datetime.now(timezone.utc)
+        st.session_state["player_context_attempted"] = True
+        try:
+            refreshed_context = _merge_automatic_context(
+                fetch_player_context(slate, "data/cache", refresh=True)
+            )
+            st.session_state["player_context"] = refreshed_context
+            st.session_state["player_context_source"] = (
+                "Sleeper + nflverse depth and injury data"
+                + (
+                    " + uploaded final active/inactive report"
+                    if st.session_state.get("final_status_context") else ""
+                )
+            )
+            st.session_state["player_context_error"] = None
+            st.session_state["player_context_built_at"] = datetime.now(timezone.utc)
+            data_health = st.session_state.get("historical_data_health", {})
+            season_value = data_health.get("season")
+            week_value = data_health.get("target_week")
+            if season_value and week_value:
+                checked_at = datetime.now(timezone.utc)
+                refreshed_weekly_context = apply_live_weather(
+                    build_weekly_context(
+                        slate, season_value, week_value, "data/cache"
+                    )
+                )
+                refreshed_snapshot = weekly_context_snapshot(
+                    refreshed_weekly_context,
+                    season=season_value,
+                    week=week_value,
+                    checked_at=checked_at,
+                    coach_signals=tuple(st.session_state.get("coach_signals", ())),
+                    slate=slate,
+                    player_context=refreshed_context,
+                )
+                st.session_state["weekly_context"] = refreshed_weekly_context
+                st.session_state["weekly_context_checked_at"] = checked_at
+                st.session_state["weekly_context_snapshot"] = refreshed_snapshot
+                append_weekly_snapshot_history(
+                    f"data/cache/weekly_context/{season_value}-week-{week_value}.jsonl",
+                    refreshed_snapshot,
+                )
+        except (OSError, ValueError) as exc:
+            st.session_state["player_context_error"] = str(exc)
+
+    news_attempt_age = attempt_age_minutes("nfl_news_last_attempted_at")
+    if (
+        st.session_state.get("automatic_news_key") != automatic_key
+        or news_attempt_age is None
+        or news_attempt_age > 15
+    ):
+        st.session_state["automatic_news_key"] = automatic_key
+        st.session_state["nfl_news_last_attempted_at"] = datetime.now(timezone.utc)
+        try:
+            news_candidates = _current_nfl_news(slate)
+            st.session_state["nfl_news_candidates"] = news_candidates
+            automatic_news_signals = infer_high_confidence_news_signals(
+                news_candidates
+            )
+            st.session_state["automatic_news_role_signals"] = (
+                automatic_news_signals
+            )
+            st.session_state["player_context"] = (
+                apply_inferred_news_signals_to_player_context(
+                    slate,
+                    tuple(st.session_state.get("player_context", ())),
+                    automatic_news_signals,
+                )
+            )
+            st.session_state["nfl_news_checked_at"] = datetime.now(timezone.utc)
+            st.session_state["nfl_news_snapshot"] = nfl_news_snapshot(news_candidates)
+            st.session_state["nfl_news_error"] = None
+            data_health = st.session_state.get("historical_data_health", {})
+            season_value = data_health.get("season")
+            week_value = data_health.get("target_week")
+            if season_value and week_value and st.session_state.get("weekly_context"):
+                st.session_state["weekly_context_snapshot"] = weekly_context_snapshot(
+                    tuple(st.session_state["weekly_context"]),
+                    season=season_value,
+                    week=week_value,
+                    checked_at=st.session_state.get("weekly_context_checked_at"),
+                    coach_signals=(
+                        tuple(st.session_state.get("coach_signals", ()))
+                        + automatic_news_signals
+                    ),
+                    slate=slate,
+                    player_context=tuple(st.session_state["player_context"]),
+                )
+        except (OSError, ValueError) as exc:
+            st.session_state["nfl_news_error"] = str(exc)
+
+    odds_key = _odds_api_key()
+    if slate.contest_format == ContestFormat.SINGLE_GAME and odds_key:
+        prop_attempt_age = attempt_age_minutes("nfl_props_last_attempted_at")
+        if (
+            st.session_state.get("automatic_props_key") != automatic_key
+            or prop_attempt_age is None
+            or prop_attempt_age > 30
+        ):
+            st.session_state["automatic_props_key"] = automatic_key
+            st.session_state["nfl_props_last_attempted_at"] = datetime.now(timezone.utc)
+            try:
+                teams = tuple(sorted(
+                    NFL_TEAM_NAMES[team]
+                    for team in slate.teams
+                    if team in NFL_TEAM_NAMES
+                ))
+                props, remaining = _current_nfl_props(odds_key, teams)
+                st.session_state["nfl_prop_consensus"] = props
+                st.session_state["nfl_prop_checked_at"] = datetime.now(timezone.utc)
+                st.session_state["nfl_prop_credits_remaining"] = remaining
+                st.session_state["nfl_props_error"] = None
+            except (OSError, ValueError) as exc:
+                st.session_state["nfl_props_error"] = str(exc)
 
 player_context = tuple(st.session_state.get("player_context", ()))
 canonical_base_projections = (
@@ -203,10 +433,41 @@ if health.get("season") and health.get("target_week"):
 projections, weekly_adjustments = apply_weekly_projection_context(
     slate, projections, weekly_context, practice_trajectories
 )
+if slate.sport == Sport.CFB:
+    weekly_adjustments = tuple(
+        st.session_state.get("cfb_weekly_adjustments", ())
+    )
+defensive_profiles = ()
+defensive_matchup_adjustments = ()
+wr_cb_matchups = ()
+if slate.sport == Sport.NFL and health.get("season") and health.get("target_week"):
+    defensive_profiles = build_cornerback_profiles(
+        slate,
+        "data/cache",
+        season=int(health["season"]),
+        week=int(health["target_week"]),
+    )
+    try:
+        wr_cb_matchups = load_wr_cb_matchups(
+            int(health["season"]), "data/cache", max_age_hours=6, timeout=3
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        wr_cb_matchups = ()
+    projections, defensive_matchup_adjustments = apply_receiver_matchup_context(
+        slate, tuple(projections), defensive_profiles, player_context, wr_cb_matchups
+    )
 projections, opportunity_assessments = apply_opportunity_risk(
     slate, projections, player_context
 )
-projections = estimate_nfl_ownership(slate, projections)
+if slate.sport == Sport.CFB and not st.session_state.get("ownership_hash"):
+    projections = estimate_cfb_ownership(slate, projections)
+else:
+    projections = estimate_nfl_ownership(slate, projections)
+ownership_calibration = None
+if slate.sport in {Sport.NFL, Sport.CFB} and not st.session_state.get("ownership_hash"):
+    projections, ownership_calibration = calibrate_estimated_ownership(
+        slate, projections, list_calibration_records()
+    )
 projections = apply_projection_confidence(
     slate, projections, player_context,
     context_age_minutes=context_age_minutes(),
@@ -215,6 +476,9 @@ st.session_state["projections"] = projections
 st.session_state["role_adjustments"] = role_adjustments
 st.session_state["opportunity_assessments"] = opportunity_assessments
 st.session_state["weekly_projection_adjustments"] = weekly_adjustments
+st.session_state["defensive_matchup_profiles"] = defensive_profiles
+st.session_state["defensive_matchup_adjustments"] = defensive_matchup_adjustments
+st.session_state["wr_cb_matchups"] = wr_cb_matchups
 projection_by_id = {item.platform_id: item for item in projections}
 role_adjustment_by_id = {item.platform_id: item for item in role_adjustments}
 opportunity_by_id = {item.platform_id: item for item in opportunity_assessments}
@@ -231,6 +495,13 @@ suggested_exposure_limits = suggest_player_exposure_limits(
 if slate.sport == Sport.CFB and slate.contest_format == ContestFormat.CLASSIC:
     # CFB volatility should scale with portfolio size instead of turning every
     # risk flag into the same hard one-lineup constraint.
+    suggested_max_once = frozenset()
+elif slate.sport == Sport.NFL and slate.contest_format == ContestFormat.SINGLE_GAME:
+    # The normal 67% Showdown exposure cap already limits every non-core player
+    # to two of three lineups. Automatically stacking one-lineup caps on several
+    # viable receivers and backs can make FanDuel's six-slot portfolio
+    # needlessly infeasible. Keep Max once available as an explicit expert
+    # choice, but do not preselect it for Showdown.
     suggested_max_once = frozenset()
 suggested_excluded = (
     suggest_default_excluded_player_ids(slate, tuple(projections), player_context)
@@ -302,6 +573,10 @@ def add_generation_warning(existing: str | None, message: str) -> str:
     return f"{existing} {message}" if existing else message
 
 
+def normalized_display_name(value: str) -> str:
+    return "".join(character for character in value.casefold() if character.isalnum())
+
+
 prelock = summarize_prelock_context(slate, player_context)
 cfb_context_confirmed = True
 cfb_acknowledged_ids = frozenset()
@@ -312,16 +587,183 @@ attention_ids = (
     | prelock.backup_quarterback_ids
     | prelock.subordinate_skill_player_ids
 )
-summary_strip(
-    f"{len(attention_ids)} player{'s' if len(attention_ids) != 1 else ''} need review",
-    f"{len(prelock.unavailable_player_ids)} unavailable · "
-    f"{len(prelock.questionable_player_ids)} injury watch · "
-    f"{len(prelock.subordinate_skill_player_ids)} role risk",
+automatic_change_rows = []
+for item in role_adjustments:
+    if abs(item.factor - 1) >= .001:
+        automatic_change_rows.append({
+            "Player": item.player,
+            "Signal": "Current role",
+            "Impact": f"{(item.factor - 1):+.0%}",
+            "Why": item.reason,
+        })
+for item in weekly_adjustments:
+    automatic_change_rows.append({
+        "Player": item.player,
+        "Signal": "Weather",
+        "Impact": f"{(item.factor - 1):+.0%}",
+        "Why": " · ".join(item.reasons),
+    })
+for item in prop_adjustments:
+    factor = (
+        item.adjusted_projection / item.original_projection
+        if item.original_projection else 1
+    )
+    automatic_change_rows.append({
+        "Player": item.player,
+        "Signal": "Betting markets",
+        "Impact": (
+            "Ceiling ↑"
+            if abs(factor - 1) < .001
+            else f"{(factor - 1):+.0%}"
+        ),
+        "Why": f"{len(item.markets)} volume/yardage markets matched",
+    })
+for item in defensive_matchup_adjustments:
+    if abs(item.median_multiplier - 1) >= .001:
+        automatic_change_rows.append({
+            "Player": item.player,
+            "Signal": "Secondary matchup",
+            "Impact": f"{(item.median_multiplier - 1):+.0%}",
+            "Why": item.reason,
+        })
+
+slate_receiver_keys = {
+    (player.team, normalized_display_name(player.name))
+    for player in players.values()
+    if player.primary_position == Position.WR
+}
+slate_wr_cb_matchups = tuple(
+    item for item in wr_cb_matchups
+    if (item.receiver_team, normalized_display_name(item.receiver))
+    in slate_receiver_keys
 )
+if slate.sport == Sport.NFL:
+    ready_sources = sum((
+        bool(player_context),
+        bool(weekly_context),
+        bool(st.session_state.get("nfl_news_candidates")),
+        bool(prop_matches),
+        bool(slate_wr_cb_matchups),
+        bool(projections),
+    ))
+    included_context = (
+        "injuries and depth · recent opportunity · news and coach roles · "
+        "rest and travel · weather · betting context · ownership · "
+        "receiver/secondary matchups"
+    )
+else:
+    ready_sources = sum((
+        bool(player_context),
+        bool(projections),
+        bool(cfb_game_environments),
+    ))
+    included_context = (
+        "current depth roles · recent usage · game totals and spreads · "
+        "kickoff weather · availability · ownership · projection confidence"
+    )
+shadow_matchups = tuple(
+    item for item in slate_wr_cb_matchups if item.projected_shadow
+)
+
+summary_strip(
+    (
+        "Ready to build"
+        if not attention_ids and not prelock.started_games
+        else f"Review {len(attention_ids)} player{'s' if len(attention_ids) != 1 else ''}"
+    ),
+    (
+        f"{len(automatic_change_rows)} automatic projection changes · "
+        f"{len(shadow_matchups)} projected shadow matchup"
+        f"{'s' if len(shadow_matchups) != 1 else ''} · "
+        f"{len(prelock.unavailable_player_ids)} unavailable"
+    ),
+)
+
+with st.container(border=True):
+    section_intro(
+        "Slate intelligence",
+        "The app has already applied the usable signals. Review the exceptions; you do not need to translate the raw data yourself.",
+        icon=":material/neurology:",
+    )
+    st.markdown(
+        f":green-badge[{ready_sources} feeds ready] "
+        f":blue-badge[{len(automatic_change_rows)} model changes] "
+        + (
+            f":orange-badge[{len(attention_ids)} need review]"
+            if attention_ids else ":green-badge[No required player decisions]"
+        )
+    )
+    st.caption(
+        f"Included automatically · {included_context}"
+    )
+    if automatic_change_rows:
+        with st.expander(
+            f"See {len(automatic_change_rows)} automatic projection changes",
+            icon=":material/auto_awesome:",
+        ):
+            st.dataframe(
+                pd.DataFrame(automatic_change_rows),
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Player": st.column_config.TextColumn(pinned=True),
+                    "Impact": st.column_config.TextColumn(width="small"),
+                    "Why": st.column_config.TextColumn(width="large"),
+                },
+            )
+    if slate_wr_cb_matchups:
+        with st.expander(
+            f"Receiver matchups · {len(slate_wr_cb_matchups)} players",
+            icon=":material/compare_arrows:",
+        ):
+            if shadow_matchups:
+                st.info(
+                    "Projected shadow · " + " · ".join(
+                        f"{item.defender} → {item.receiver}"
+                        for item in shadow_matchups
+                    ),
+                    icon=":material/person_pin_circle:",
+                )
+            st.caption(
+                "Shadow labels are ESPN pregame projections, not confirmed assignments. "
+                "Alignment percentages show where each player has actually lined up."
+            )
+            st.dataframe(
+                pd.DataFrame([{
+                    "Receiver": item.receiver,
+                    "Team": item.receiver_team,
+                    "Primary WR spot": item.receiver_position,
+                    "Defender": item.defender,
+                    "Primary CB spot": item.defender_position,
+                    "Shadow": "Projected" if item.projected_shadow else "No",
+                    "Zone %": item.zone_pct,
+                    "Matchup": item.matchup_fantasy_rate_delta,
+                } for item in slate_wr_cb_matchups]),
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Receiver": st.column_config.TextColumn(pinned=True),
+                    "Zone %": st.column_config.NumberColumn(format="%d%%"),
+                    "Matchup": st.column_config.NumberColumn(
+                        format="%+.2f",
+                        help="ESPN matchup fantasy-points-per-route differential. Positive favors the receiver.",
+                    ),
+                },
+            )
+
 action_guide(
     1,
-    "Review flagged players",
-    "Check the player table, then exclude anyone who is out or who you do not trust.",
+    "Review only the exceptions",
+    "Unavailable players are handled automatically. Check the flagged names below, then build.",
+)
+show_optional_tools = st.toggle(
+    "Review data sources or make a manual override",
+    value=False,
+    key=f"build-optional-tools-{hash(slate)}",
+    help=(
+        "Shows source tables, templates, uploads, final-status overrides, and "
+        "manual role reports. The app loads its normal inputs automatically."
+    ),
 )
 age_minutes = context_age_minutes()
 if slate.sport == Sport.NFL:
@@ -412,10 +854,15 @@ if slate.sport == Sport.NFL:
         )
     if prelock.started_games:
         st.error(
-            f"{len(prelock.started_games)} game(s) appear to have started. Do not submit players from locked games.",
+            f"{len(prelock.started_games)} game(s) have started. Players from "
+            "those games will be excluded from fresh lineup generation.",
             icon=":material/lock_clock:",
         )
     if weekly_context:
+        st.caption(
+            f"Weekly context loaded automatically for {len(weekly_context)} teams."
+        )
+    if weekly_context and show_optional_tools:
         st.markdown("**Weekly game context**")
         st.caption(
             "Rest, travel, practice participation, weather, and opponent defensive "
@@ -534,21 +981,10 @@ if slate.sport == Sport.NFL:
                     f"{item.player}: {item.signal}" for item in coach_signals[:6]
                 )
             )
-        if st.button(
-            "Scan recent team news",
-            icon=":material/newspaper:",
-            width="stretch",
-            key="scan-nfl-news",
-        ):
-            with st.spinner("Checking attributed team and player reports…"):
-                news_candidates = _current_nfl_news(slate)
-            st.session_state["nfl_news_candidates"] = news_candidates
-            st.session_state["nfl_news_checked_at"] = datetime.now(timezone.utc)
-            st.session_state["nfl_news_snapshot"] = nfl_news_snapshot(news_candidates)
         if news_candidates := st.session_state.get("nfl_news_candidates"):
             st.caption(
-                "Recent reports matched to slate players. Open the source before "
-                "recording a coach-role signal; headlines do not alter projections."
+                "Recent team news loaded automatically. Reports are matched to slate "
+                "players; open the source before recording a coach-role signal."
             )
             st.dataframe(
                 pd.DataFrame([{
@@ -567,79 +1003,67 @@ if slate.sport == Sport.NFL:
                     "Open": st.column_config.LinkColumn("Open", display_text="Read"),
                 },
             )
-    if st.button(
-        "Refresh injuries & depth chart",
-        icon=":material/refresh:",
-        width="stretch",
-        key="refresh-player-context",
-    ):
-        try:
-            with st.spinner("Refreshing injuries and depth charts…"):
-                refreshed = fetch_player_context(slate, "data/cache", refresh=True)
-            refreshed = merge_refreshed_player_context(refreshed)
-            source = "Sleeper + nflverse depth and injury data"
-            if st.session_state.get("final_status_context"):
-                source += " + uploaded final active/inactive report"
-            store_player_context(refreshed, source)
-            health = st.session_state.get("historical_data_health", {})
-            season_value = health.get("season")
-            week_value = health.get("target_week")
-            if season_value and week_value:
-                checked_at = datetime.now(timezone.utc)
-                weekly_context = apply_live_weather(
-                    build_weekly_context(
-                        slate, season_value, week_value, "data/cache"
-                    )
+            if automatic_news_signals := st.session_state.get(
+                "automatic_news_role_signals"
+            ):
+                st.info(
+                    f"{len(automatic_news_signals)} explicit first-party workload "
+                    "signal(s) were applied automatically. Ambiguous reports remain "
+                    "review-only.",
+                    icon=":material/auto_awesome:",
                 )
-                weekly_snapshot = weekly_context_snapshot(
-                    weekly_context,
-                    season=season_value,
-                    week=week_value,
-                    checked_at=checked_at,
-                    coach_signals=tuple(st.session_state.get("coach_signals", ())),
-                    slate=slate,
-                    player_context=refreshed,
-                )
-                st.session_state["weekly_context"] = weekly_context
-                st.session_state["weekly_context_checked_at"] = checked_at
-                st.session_state["weekly_context_snapshot"] = weekly_snapshot
-                append_weekly_snapshot_history(
-                    f"data/cache/weekly_context/{season_value}-week-{week_value}.jsonl",
-                    weekly_snapshot,
-                )
-            st.session_state.pop(f"build-exclusions-{hash(slate)}", None)
-            st.session_state.pop(f"build-max-once-{hash(slate)}", None)
-            st.toast("Injuries and depth chart are current.", icon=":material/check_circle:")
-            st.rerun()
-        except (OSError, ValueError) as exc:
-            st.session_state["player_context_error"] = str(exc)
-            st.error("Injuries and depth chart could not be refreshed. Try again before lock.")
-    st.markdown("**Final active/inactive report**")
-    st.caption(
-        "Optional, but strongest before lock. Enter ACTIVE, INACTIVE, or OUT for "
-        "confirmed players. This supersedes stale salary and practice statuses and "
-        "is saved inside the run package."
-    )
-    final_status_actions = st.columns(2)
-    final_status_actions[0].download_button(
-        "Download status template",
-        final_status_csv_template(slate),
-        file_name="nfl-final-status-template.csv",
-        mime="text/csv",
-        icon=":material/download:",
-        width="stretch",
-    )
-    with final_status_actions[1]:
-        final_status_upload = compact_file_uploader(
-            "Add final statuses",
-            "Upload completed status file",
-            type=("csv",),
-            key=(
-                f"final-status-upload-{hash(slate)}-"
-                f"{st.session_state.get('final_status_upload_version', 0)}"
-            ),
-            help="Optional. Upload confirmed ACTIVE, INACTIVE, or OUT statuses using the template.",
+    live_errors = tuple(filter(None, (
+        st.session_state.get("player_context_error"),
+        st.session_state.get("nfl_news_error"),
+        st.session_state.get("nfl_props_error"),
+    )))
+    if live_errors:
+        st.warning(
+            "Some live context could not be loaded automatically. Saved data remains "
+            "available; retry before lock if the issue persists.",
+            icon=":material/cloud_off:",
         )
+        if st.button(
+            "Retry live data",
+            icon=":material/refresh:",
+            width="stretch",
+            key="retry-live-context",
+        ):
+            for key in (
+                "automatic_context_key", "automatic_news_key", "automatic_props_key",
+                "player_context_last_attempted_at", "nfl_news_last_attempted_at",
+                "nfl_props_last_attempted_at",
+            ):
+                st.session_state.pop(key, None)
+            st.rerun()
+    final_status_upload = None
+    if show_optional_tools:
+        st.markdown("**Final active/inactive report**")
+        st.caption(
+            "Optional, but strongest before lock. Enter ACTIVE, INACTIVE, or OUT for "
+            "confirmed players. This supersedes stale salary and practice statuses and "
+            "is saved inside the run package."
+        )
+        final_status_actions = st.columns(2)
+        final_status_actions[0].download_button(
+            "Download status template",
+            final_status_csv_template(slate),
+            file_name="nfl-final-status-template.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            width="stretch",
+        )
+        with final_status_actions[1]:
+            final_status_upload = compact_file_uploader(
+                "Add final statuses",
+                "Upload completed status file",
+                type=("csv",),
+                key=(
+                    f"final-status-upload-{hash(slate)}-"
+                    f"{st.session_state.get('final_status_upload_version', 0)}"
+                ),
+                help="Optional. Upload confirmed ACTIVE, INACTIVE, or OUT statuses using the template.",
+            )
     if final_status_upload is not None:
         final_status_content = final_status_upload.getvalue()
         final_status_hash = hashlib.sha256(final_status_content).hexdigest()
@@ -673,7 +1097,7 @@ if slate.sport == Sport.NFL:
             f"{coverage:.0%} of slate confirmed",
             icon=":material/verified:",
         )
-        if st.button(
+        if show_optional_tools and st.button(
             "Clear final-status report",
             icon=":material/delete_sweep:",
             width="stretch",
@@ -699,59 +1123,33 @@ if slate.sport == Sport.NFL:
             st.session_state.pop(f"build-max-once-{hash(slate)}", None)
             st.toast("Final-status overrides cleared.", icon=":material/check_circle:")
             st.rerun()
-    odds_key = os.environ.get("THE_ODDS_API_KEY", "")
-    if not odds_key:
-        try:
-            odds_key = str(st.secrets.get("THE_ODDS_API_KEY", ""))
-        except (FileNotFoundError, KeyError):
-            odds_key = ""
+    odds_key = _odds_api_key()
     estimated_prop_cost = len(slate.games) * len(PROP_MARKETS)
     if odds_key:
-        if st.button(
-            "Refresh betting-market roles",
-            icon=":material/query_stats:",
-            width="stretch",
-            key=f"refresh-nfl-props-{hash(slate)}",
-            help=(
-                f"Requests {len(PROP_MARKETS)} player-prop markets for each of "
-                f"{len(slate.games)} games; estimated maximum cost is "
-                f"{estimated_prop_cost} Odds API credits."
-            ),
-        ):
-            try:
-                teams = frozenset(
-                    NFL_TEAM_NAMES[team]
-                    for team in slate.teams
-                    if team in NFL_TEAM_NAMES
-                )
-                with st.spinner("Reading current player-prop markets…"):
-                    props, remaining = fetch_nfl_prop_consensus(
-                        odds_key, teams=teams
-                    )
-                st.session_state["nfl_prop_consensus"] = props
-                st.session_state["nfl_prop_checked_at"] = datetime.now(timezone.utc)
-                st.session_state["nfl_prop_credits_remaining"] = remaining
-                st.rerun()
-            except (OSError, ValueError) as exc:
-                st.error(str(exc))
         if st.session_state.get("nfl_prop_checked_at"):
             remaining = st.session_state.get("nfl_prop_credits_remaining")
             st.caption(
-                f"Betting roles · {prop_matches} players matched"
+                f"Betting roles loaded automatically · {prop_matches} players matched"
                 + (f" · {remaining} API credits remaining" if remaining is not None else "")
+            )
+        elif slate.contest_format == ContestFormat.CLASSIC:
+            st.caption(
+                "Player-prop markets are not auto-requested for full Classic slates "
+                f"because one refresh can cost up to {estimated_prop_cost} API credits. "
+                "Game, injury, role, weather, and news context still load automatically."
             )
     else:
         st.caption(
             "Add THE_ODDS_API_KEY to Streamlit secrets to enable current NFL "
             "player-prop role confirmation."
         )
-    st.divider()
-    st.markdown("**Late role report**")
-    st.caption(
-        "Use confirmed beat-report, coach, or inactive-list information when the "
-        "depth chart no longer describes the expected workload. The run archive "
-        "will save the adjustment and your note."
-    )
+    if show_optional_tools:
+        st.markdown("**Late role report**")
+        st.caption(
+            "Use confirmed beat-report, coach, or inactive-list information when the "
+            "depth chart no longer describes the expected workload. The run archive "
+            "will save the adjustment and your note."
+        )
     role_candidates = sorted(
         (
             player_id for player_id, player in players.items()
@@ -767,7 +1165,7 @@ if slate.sport == Sport.NFL:
         placeholder="Choose a player",
         key=f"role-report-player-{hash(slate)}",
         help="Only add a report when it materially changes the expected game-day role.",
-    )
+    ) if show_optional_tools else None
     role_choice = st.segmented_control(
         "Expected workload",
         ("Expanded", "Normal", "Committee", "Limited"),
@@ -778,14 +1176,14 @@ if slate.sport == Sport.NFL:
             "Normal leaves the median unchanged and suppresses a stale depth-chart penalty."
         ),
         key=f"role-report-choice-{hash(slate)}",
-    )
+    ) if show_optional_tools else "Normal"
     role_note = st.text_input(
         "What changed?",
         placeholder="Example: coach said he will not lead the backfield",
         key=f"role-report-note-{hash(slate)}",
-    )
-    role_buttons = st.columns(2)
-    if role_buttons[0].button(
+    ) if show_optional_tools else ""
+    role_buttons = st.columns(2) if show_optional_tools else (None, None)
+    if show_optional_tools and role_buttons[0].button(
         "Apply role report",
         type="primary",
         width="stretch",
@@ -795,7 +1193,7 @@ if slate.sport == Sport.NFL:
         store_role_report(role_player_id, role_choice.casefold(), role_note)
         st.rerun()
     selected_context = context_by_id.get(role_player_id) if role_player_id else None
-    if role_buttons[1].button(
+    if show_optional_tools and role_buttons[1].button(
         "Clear selected report",
         width="stretch",
         disabled=selected_context is None or not selected_context.expected_role,
@@ -804,7 +1202,7 @@ if slate.sport == Sport.NFL:
         store_role_report(role_player_id, None, "")
         st.rerun()
     active_role_reports = [item for item in player_context if item.expected_role]
-    if active_role_reports:
+    if show_optional_tools and active_role_reports:
         st.dataframe(
             [
                 {
@@ -839,26 +1237,28 @@ else:
             f"{unavailable_count} unavailable · {questionable_count} injury watch · "
             f"{cfb_model}"
         )
-        st.download_button(
-            "Download availability template",
-            player_context_csv_template(slate),
-            "cfb-player-context.csv",
-            "text/csv",
-            icon=":material/download:",
-            width="stretch",
-        )
-        context_file = compact_file_uploader(
-            "Add availability or depth chart",
-            "Current availability / depth-chart CSV",
-            type="csv",
-            key=f"cfb-player-context-{hash(slate)}",
-            help=(
-                "Use the template above. Status values such as OUT or QUESTIONABLE, "
-                "depth order, and active=false feed directly into exclusions and role limits. "
-                "To add a new starter with no season usage, set depth_chart_position=1, "
-                "active=true, and enter a positive verified_projection."
-            ),
-        )
+        context_file = None
+        if show_optional_tools:
+            st.download_button(
+                "Download availability template",
+                player_context_csv_template(slate),
+                "cfb-player-context.csv",
+                "text/csv",
+                icon=":material/download:",
+                width="stretch",
+            )
+            context_file = compact_file_uploader(
+                "Add availability or depth chart",
+                "Current availability / depth-chart CSV",
+                type="csv",
+                key=f"cfb-player-context-{hash(slate)}",
+                help=(
+                    "Use the template above. Status values such as OUT or QUESTIONABLE, "
+                    "depth order, and active=false feed directly into exclusions and role limits. "
+                    "To add a new starter with no season usage, set depth_chart_position=1, "
+                    "active=true, and enter a positive verified_projection."
+                ),
+            )
         if context_file is not None:
             content = context_file.getvalue()
             context_hash = hashlib.sha256(content).hexdigest()
@@ -963,6 +1363,7 @@ maximum_player_exposure = .67
 include_ceiling_lineup = True
 run_label = ""
 locked = []
+required_once = []
 max_once = list(suggested_max_once)
 if slate.contest_format == ContestFormat.CLASSIC:
     maximum_qb_exposure = .67
@@ -1054,13 +1455,33 @@ if customize_strategy:
                 ),
             ))
 
-        if slate.contest_format == ContestFormat.CLASSIC:
-            locked = st.multiselect(
-                "Lock into every lineup",
-                tuple(pid for pid in players if pid not in suggested_excluded),
+        locked = st.multiselect(
+            "Lock into every lineup",
+            tuple(pid for pid in players if pid not in suggested_excluded),
+            format_func=label,
+            key=f"build-locks-{hash(slate)}",
+            help=(
+                "Requires each selected player in every generated lineup. "
+                "In Showdown, this does not force the Captain/MVP slot."
+            ),
+        )
+        if slate.contest_format == ContestFormat.SINGLE_GAME and lineup_count > 1:
+            required_once = st.multiselect(
+                "Include in at least one lineup",
+                tuple(
+                    pid for pid in players
+                    if pid not in suggested_excluded and pid not in locked
+                ),
                 format_func=label,
-                key=f"build-locks-{hash(slate)}",
+                key=f"build-required-once-{hash(slate)}",
+                help=(
+                    "Guarantees portfolio exposure without forcing the player into "
+                    "every lineup. Use this for a credible trend or game-script path "
+                    "you want represented once."
+                ),
             )
+        else:
+            required_once = ()
         max_once = st.multiselect(
             "Max once", tuple(pid for pid in players if pid not in locked),
             default=tuple(pid for pid in suggested_max_once if pid not in locked),
@@ -1185,7 +1606,11 @@ summary_strip(
     f"{len(projections)} projected players · {portfolio_label}",
 )
 
-st.subheader("Players to review")
+st.subheader("Player decisions")
+st.caption(
+    "Start with Flagged. Unavailable players are already excluded; open All only "
+    "when you want to inspect the full slate."
+)
 status_view = st.segmented_control(
     "Status filter",
     ("All", "Available", "Flagged", "Unavailable"),
@@ -1194,6 +1619,15 @@ status_view = st.segmented_control(
     width="stretch",
 )
 unavailable_statuses = {"IR", "O", "OUT"}
+automatic_changes_by_player: dict[str, list[str]] = {}
+for change in automatic_change_rows:
+    automatic_changes_by_player.setdefault(
+        normalized_display_name(change["Player"]), []
+    ).append(f'{change["Signal"]} {change["Impact"]}')
+receiver_matchup_by_player = {
+    (item.receiver_team, normalized_display_name(item.receiver)): item
+    for item in slate_wr_cb_matchups
+}
 
 
 def include_in_status_view(player) -> bool:
@@ -1231,14 +1665,29 @@ for player in players.values():
     projection = projection_by_id[player.platform_id]
     role_adjustment = role_adjustment_by_id.get(player.platform_id)
     opportunity = opportunity_by_id.get(player.platform_id)
+    context = context_by_id.get(player.platform_id)
+    model_signals = automatic_changes_by_player.get(
+        normalized_display_name(player.name), []
+    )
+    receiver_matchup = receiver_matchup_by_player.get(
+        (player.team, normalized_display_name(player.name))
+    )
     row = {
         "Player": player.name,
         "Pos": player.primary_position.value,
         "Team": player.team,
         "Opp": player.opponent,
+        "Status": player.status or "Available",
         "Salary": player.salary,
         "Projection": projection.projected_points,
         "P90": projection.p90 if projection.p90 is not None else projection.ceiling,
+        "Model signal": " · ".join(model_signals) if model_signals else "No numeric change",
+        "WR/CB": (
+            f"{receiver_matchup.defender} · "
+            + ("projected shadow" if receiver_matchup.projected_shadow else receiver_matchup.defender_position)
+            if receiver_matchup else "—"
+        ),
+        "Alignment": context.alignment if context and context.alignment else "—",
         "Bust %": (
             100 * projection.bust_probability
             if projection.bust_probability is not None else None
@@ -1347,13 +1796,22 @@ st.dataframe(
         "Why": st.column_config.TextColumn(
             help="The specific current-role reason for any projection reduction."
         ),
+        "Model signal": st.column_config.TextColumn(
+            help="Automatic projection or ceiling changes already applied from role, weather, betting markets, or the secondary matchup.",
+        ),
+        "WR/CB": st.column_config.TextColumn(
+            help="The pregame receiver/cornerback assignment. A shadow label is projected, not confirmed.",
+        ),
+        "Alignment": st.column_config.TextColumn(
+            help="Primary depth-chart alignment such as X, Z, slot, left, or right.",
+        ),
     },
     column_order=(
         None
         if show_advanced_player_metrics
         else (
-            "Player", "Position", "Team", "Salary", "Projection", "P90",
-            "Status", "Opportunity",
+            "Player", "Pos", "Team", "Salary", "Projection", "P90",
+            "Model signal", "WR/CB", "Status", "Opportunity",
         )
     ),
     width="stretch",
@@ -1361,19 +1819,35 @@ st.dataframe(
     height=min(420, 36 + max(1, len(pool_rows)) * 35),
 )
 
-with st.container(border=True):
-    section_intro(
-        "Exclude a player",
-        "Unavailable players and clearly subordinate backup quarterbacks are selected automatically. You can override any suggestion.",
-        icon=":material/person_remove:",
-    )
+exclusion_key = f"build-exclusions-{hash(slate)}"
+adjust_exclusions = st.toggle(
+    "Adjust player exclusions",
+    value=False,
+    key=f"show-{exclusion_key}",
+    help=(
+        "Unavailable players and clearly subordinate backup quarterbacks are "
+        "excluded automatically. Open this only to override the recommendation."
+    ),
+)
+if adjust_exclusions:
     excluded = st.multiselect(
-        "Players to exclude", tuple(pid for pid in players if pid not in locked),
+        "Players to exclude",
+        tuple(
+            pid for pid in players
+            if pid not in locked and pid not in required_once
+        ),
         default=tuple(pid for pid in suggested_excluded if pid not in locked),
-        format_func=label, key=f"build-exclusions-{hash(slate)}",
+        format_func=label, key=exclusion_key,
         help="Excluded players cannot appear in any generated lineup.",
     )
+else:
+    excluded = tuple(pid for pid in suggested_excluded if pid not in locked)
+    if excluded:
+        st.caption(
+            f"{len(excluded)} unavailable or unsafe-role player(s) will be excluded automatically."
+        )
 locked_ids, excluded_ids = frozenset(locked), frozenset(excluded)
+required_once_ids = frozenset(required_once) - locked_ids - excluded_ids
 limited_ids = frozenset(max_once) - locked_ids - excluded_ids
 if slate.sport == Sport.CFB:
     current_verified_context_ids = (
@@ -1484,6 +1958,8 @@ if include_ceiling_lineup:
     strategy_parts.append("final ceiling lineup")
 if limited_ids:
     strategy_parts.append(f"{len(limited_ids)} max-once players")
+if required_once_ids:
+    strategy_parts.append(f"{len(required_once_ids)} represented at least once")
 if ownership_coverage >= .75:
     strategy_parts.append("ownership leverage")
 summary_strip("Strategy ready", " · ".join(strategy_parts))
@@ -1504,7 +1980,8 @@ config_key = (
     st.session_state.get("projection_key"), st.session_state.get("ownership_hash"),
     st.session_state.get("external_projection_hash"),
     st.session_state.get("nfl_prop_checked_at"),
-    hash(slate), tuple(sorted(locked_ids)), tuple(sorted(excluded_ids)), tuple(sorted(limited_ids)),
+    hash(slate), tuple(sorted(locked_ids)), tuple(sorted(required_once_ids)),
+    tuple(sorted(excluded_ids)), tuple(sorted(limited_ids)),
     lineup_count, minimum_unique, maximum_player_exposure, include_ceiling_lineup,
     maximum_qb_exposure if slate.contest_format == ContestFormat.CLASSIC else None,
     maximum_dst_exposure if slate.contest_format == ContestFormat.CLASSIC else None,
@@ -1553,13 +2030,69 @@ if generate_clicked:
                         "The final live player-news refresh failed, so the most recent "
                         "available snapshot was used. Confirm player availability before lock."
                     ))
+        live_weekly_context = tuple(
+            st.session_state.get("weekly_context", ())
+        )
+        weekly_age = attempt_age_minutes("weekly_context_checked_at")
+        if (
+            slate.sport == Sport.NFL
+            and health.get("season")
+            and health.get("target_week")
+            and (weekly_age is None or weekly_age > 15)
+        ):
+            with st.spinner("Refreshing kickoff weather and weekly context…"):
+                try:
+                    checked_at = datetime.now(timezone.utc)
+                    live_weekly_context = apply_live_weather(
+                        build_weekly_context(
+                            slate,
+                            health["season"],
+                            health["target_week"],
+                            "data/cache",
+                        )
+                    )
+                    live_snapshot = weekly_context_snapshot(
+                        live_weekly_context,
+                        season=health["season"],
+                        week=health["target_week"],
+                        checked_at=checked_at,
+                        coach_signals=(
+                            tuple(st.session_state.get("coach_signals", ()))
+                            + tuple(st.session_state.get(
+                                "automatic_news_role_signals", ()
+                            ))
+                        ),
+                        slate=slate,
+                        player_context=tuple(live_context),
+                    )
+                    st.session_state["weekly_context"] = live_weekly_context
+                    st.session_state["weekly_context_checked_at"] = checked_at
+                    st.session_state["weekly_context_snapshot"] = live_snapshot
+                    append_weekly_snapshot_history(
+                        f"data/cache/weekly_context/{health['season']}-week-"
+                        f"{health['target_week']}.jsonl",
+                        live_snapshot,
+                    )
+                except (OSError, ValueError) as exc:
+                    generation_warning = add_generation_warning(
+                        generation_warning,
+                        "The final kickoff-weather refresh failed, so the latest "
+                        "available weather snapshot was used.",
+                    )
+                    st.session_state["weekly_context_error"] = str(exc)
         projections, role_adjustments = apply_current_role_adjustments(
             slate, base_projections, tuple(live_context)
         )
         projections, opportunity_assessments = apply_opportunity_risk(
             slate, projections, tuple(live_context)
         )
-        projections = estimate_nfl_ownership(slate, projections)
+        if slate.sport == Sport.CFB and not st.session_state.get("ownership_hash"):
+            projections = estimate_cfb_ownership(slate, projections)
+            projections, ownership_calibration = calibrate_estimated_ownership(
+                slate, projections, list_calibration_records()
+            )
+        else:
+            projections = estimate_nfl_ownership(slate, projections)
         projections = apply_projection_confidence(
             slate, projections, tuple(live_context),
             context_age_minutes=context_age_minutes(),
@@ -1568,30 +2101,119 @@ if generate_clicked:
         projections, weekly_adjustments = apply_weekly_projection_context(
             slate,
             projections,
-            tuple(st.session_state.get("weekly_context", ())),
+            live_weekly_context,
             practice_trajectories,
         )
+        if slate.sport == Sport.CFB:
+            weekly_adjustments = tuple(
+                st.session_state.get("cfb_weekly_adjustments", ())
+            )
+        defensive_profiles = ()
+        defensive_matchup_adjustments = ()
+        wr_cb_matchups = tuple(st.session_state.get("wr_cb_matchups", ()))
+        if (
+            slate.sport == Sport.NFL
+            and health.get("season")
+            and health.get("target_week")
+        ):
+            defensive_profiles = build_cornerback_profiles(
+                slate,
+                "data/cache",
+                season=int(health["season"]),
+                week=int(health["target_week"]),
+            )
+            if not wr_cb_matchups:
+                try:
+                    wr_cb_matchups = load_wr_cb_matchups(
+                        int(health["season"]), "data/cache", max_age_hours=6,
+                        timeout=3,
+                    )
+                except (OSError, ValueError, json.JSONDecodeError):
+                    wr_cb_matchups = ()
+            projections, defensive_matchup_adjustments = apply_receiver_matchup_context(
+                slate, tuple(projections), defensive_profiles,
+                tuple(live_context), wr_cb_matchups,
+            )
+        weekly_context = live_weekly_context
         st.session_state["projections"] = projections
         st.session_state["role_adjustments"] = role_adjustments
         st.session_state["opportunity_assessments"] = opportunity_assessments
         st.session_state["weekly_projection_adjustments"] = weekly_adjustments
+        st.session_state["defensive_matchup_profiles"] = defensive_profiles
+        st.session_state["defensive_matchup_adjustments"] = defensive_matchup_adjustments
+        st.session_state["wr_cb_matchups"] = wr_cb_matchups
         live_excluded = suggest_default_excluded_player_ids(
             slate, tuple(projections), live_context
         ) & players.keys()
+        started_player_ids = started_game_player_ids(slate) & players.keys()
+        started_games = sorted({
+            players[player_id].game
+            for player_id in started_player_ids
+        })
+        locked_after_kickoff = locked_ids & started_player_ids
+        if locked_after_kickoff:
+            names = ", ".join(sorted(
+                players[player_id].name for player_id in locked_after_kickoff
+            ))
+            raise RuntimeError(
+                f"A locked player's game has already started: {names}. "
+                "Fresh lineups cannot include players from locked games."
+            )
+        if started_player_ids and len(started_player_ids) == len(players):
+            raise RuntimeError(
+                "Every game on this slate has already started, so a new legal "
+                "lineup cannot be generated."
+            )
+        if started_player_ids:
+            generation_warning = add_generation_warning(
+                generation_warning,
+                f"Players from {len(started_games)} started game(s) were removed "
+                "from this fresh-lineup build."
+            )
+        live_excluded |= started_player_ids
         newly_unsafe_locks = locked_ids & live_excluded
         if newly_unsafe_locks:
             names = ", ".join(sorted(players[player_id].name for player_id in newly_unsafe_locks))
             raise RuntimeError(
                 f"The latest player news flagged a locked player: {names}. Refresh and review the player pool."
             )
+        newly_unsafe_required = required_once_ids & live_excluded
+        if newly_unsafe_required:
+            names = ", ".join(sorted(
+                players[player_id].name for player_id in newly_unsafe_required
+            ))
+            raise RuntimeError(
+                "A player marked for portfolio exposure is no longer eligible: "
+                f"{names}. Remove that requirement or refresh the player pool."
+            )
         effective_excluded_ids = excluded_ids | live_excluded
-        live_limited = suggest_max_once_player_ids(
+        live_risk_ids = suggest_max_once_player_ids(
             slate, tuple(projections), live_context
         ) & players.keys()
+        live_limited = live_risk_ids
+        cfb_fragile_ids = (
+            live_risk_ids
+            if slate.sport == Sport.CFB
+            and slate.contest_format == ContestFormat.CLASSIC
+            else frozenset()
+        )
         live_exposure_limits = suggest_player_exposure_limits(
             slate, tuple(projections), live_context, opportunity_assessments
         )
-        if slate.sport == Sport.CFB and slate.contest_format == ContestFormat.CLASSIC:
+        secondary_role_ids = suggest_secondary_role_player_ids(
+            slate, live_context
+        ) - locked_ids - effective_excluded_ids
+        if (
+            slate.sport == Sport.CFB
+            and slate.contest_format == ContestFormat.CLASSIC
+        ) or (
+            slate.sport == Sport.NFL
+            and slate.contest_format == ContestFormat.SINGLE_GAME
+        ):
+            # CFB uses a lineup-level fragile-player allowance. NFL Showdown's
+            # normal 67% portfolio exposure plus its one-fragile-player lineup
+            # limit already controls these risks; applying Max once as well
+            # overconstrains FanDuel's six roster slots.
             live_limited = frozenset()
         effective_limited_ids = (
             limited_ids | live_limited
@@ -1604,11 +2226,21 @@ if generate_clicked:
             and player_id not in effective_limited_ids
         ))
         effective_player_exposure = maximum_player_exposure
+        if (
+            slate.sport == Sport.CFB
+            and slate.contest_format == ContestFormat.CLASSIC
+            and lineup_count == 2
+            and maximum_player_exposure < 1
+        ):
+            # A fractional cap cannot express two-of-two exposure. Preserve
+            # lineup uniqueness, but allow a trusted core to appear in both
+            # entries instead of forcing two completely disjoint portfolios.
+            effective_player_exposure = 1.0
         effective_minimum_unique = minimum_unique
         protected_exposure_limits = effective_exposure_limits
         effective_ownership_penalty = (
             .05 if ownership_source == "uploaded" and ownership_coverage >= .75
-            else .025 if slate.sport == Sport.CFB and ownership_coverage >= .75
+            else .01 if slate.sport == Sport.CFB and ownership_coverage >= .75
             else .01 if (
                 slate.sport == Sport.NFL
                 and ownership_source == "slate-relative estimate"
@@ -1624,8 +2256,18 @@ if generate_clicked:
                     excluded_player_ids=effective_excluded_ids,
                     limited_player_ids=effective_limited_ids,
                     player_exposure_limits=effective_exposure_limits,
-                    fragile_player_ids=live_limited,
-                    maximum_fragile_players=2,
+                    fragile_player_ids=(
+                        cfb_fragile_ids if slate.sport == Sport.CFB else live_limited
+                    ),
+                    maximum_fragile_players=(
+                        recommended_cfb_maximum_fragile_players(slate.platform)
+                        if slate.sport == Sport.CFB else 2
+                    ),
+                    secondary_role_player_ids=secondary_role_ids,
+                    maximum_secondary_role_players=(
+                        1 if slate.sport == Sport.NFL else None
+                    ),
+                    secondary_role_upside_exception_ratio=.95,
                     qb_stack_size=1 if require_qb_stack else 0,
                     require_opponent_bring_back=require_qb_stack and require_bring_back,
                     ceiling_weight=.3, minimum_stack_projection=7 if require_qb_stack else 0,
@@ -1633,6 +2275,9 @@ if generate_clicked:
                     minimum_stack_ceiling=12 if require_qb_stack else 0,
                     minimum_bring_back_ceiling=12 if require_qb_stack and require_bring_back else 0,
                     unique_primary_stacks=require_qb_stack,
+                    minimum_portfolio_bring_backs=(
+                        1 if slate.sport == Sport.NFL and require_qb_stack else 0
+                    ),
                     ownership_penalty=effective_ownership_penalty,
                     second_tight_end_minimum_projection=(
                         9 if slate.sport == Sport.NFL else 0
@@ -1662,12 +2307,13 @@ if generate_clicked:
                 lineups = (
                     generate_classic_3max_portfolio(
                         slate, matches, settings,
+                        minimum_fallback_projection_ratio=.80,
                         candidate_diagnostics=classic_candidate_diagnostics,
                     )
                     if use_tuned_3max else
                     generate_classic_lineups(
                         slate, matches, lineup_count, minimum_unique_players=minimum_unique,
-                        settings=settings, maximum_player_exposure=maximum_player_exposure,
+                        settings=settings, maximum_player_exposure=effective_player_exposure,
                         maximum_qb_exposure=maximum_qb_exposure,
                         maximum_dst_exposure=maximum_dst_exposure,
                         lineup_ceiling_weights=(
@@ -1679,14 +2325,26 @@ if generate_clicked:
                             if include_ceiling_lineup else None
                         ),
                         minimum_projection_ratio=(
-                            .75 if slate.sport == Sport.CFB and lineup_count == 3 else 0
+                            recommended_cfb_minimum_projection_ratio(
+                                slate.platform, lineup_count
+                            ) if slate.sport == Sport.CFB
+                            else 0
                         ),
                     )
                 )
+                if classic_candidate_diagnostics.get("projection_floor_relaxed"):
+                    generation_warning = add_generation_warning(
+                        generation_warning,
+                        "The strict Classic projection floor could not support all "
+                        "three lineups alongside the selected exposure, uniqueness, "
+                        "stack, and bring-back rules. The optimizer used its "
+                        "quality-penalized fallback; review the lowest-projected "
+                        "lineup before entry.",
+                    )
             else:
                 showdown_fragile_ids = frozenset(
                     player_id
-                    for player_id in live_limited
+                    for player_id in live_risk_ids
                     if players[player_id].primary_position
                     in {Position.RB, Position.WR, Position.TE}
                 )
@@ -1707,6 +2365,8 @@ if generate_clicked:
                     maximum_fragile_players=1,
                     bust_probability_penalty=.5,
                     ownership_penalty=effective_ownership_penalty,
+                    locked_player_ids=locked_ids,
+                    required_portfolio_player_ids=required_once_ids,
                 )
                 use_tuned_3max = (
                     lineup_count == 3 and minimum_unique == 2
@@ -1718,6 +2378,33 @@ if generate_clicked:
                     == DEFAULT_SHOWDOWN_MAX_KICKERS_AND_DEFENSES
                 )
                 if use_tuned_3max:
+                    # Weekday alone is not a scoring signal: since 2015,
+                    # short-rest Thursday games have scored almost identically
+                    # to the rest of the league after accounting for the market
+                    # total. A genuinely low total is direct, slate-specific
+                    # evidence for preserving one K/DST-heavy candidate even
+                    # when the weather is benign.
+                    special_teams_environment = (
+                        supports_showdown_special_teams_scenario(weekly_context)
+                    )
+                    special_teams_settings = (
+                        replace(
+                            settings,
+                            multiplier_positions=frozenset({
+                                Position.QB, Position.RB, Position.WR,
+                                Position.TE, Position.K, Position.DST,
+                            }),
+                            minimum_multiplier_ceiling=12,
+                            minimum_kickers_and_defenses=2,
+                            minimum_salary_remaining=(
+                                3_000 if slate.platform == Platform.FANDUEL else 2_500
+                            ),
+                            maximum_dst_opponents=2,
+                            require_multiplier_receiver_qb=False,
+                            ceiling_weight=.55,
+                        )
+                        if special_teams_environment else None
+                    )
                     trusted_core_ids = trusted_showdown_core_ids(
                         slate,
                         tuple(projections),
@@ -1730,6 +2417,7 @@ if generate_clicked:
                             matches,
                             settings,
                             universal_core_player_ids=trusted_core_ids,
+                            special_teams_settings=special_teams_settings,
                         )
                     except LineupOptimizationError:
                         # FanDuel's six-slot format needs 18 appearances across
@@ -1745,6 +2433,7 @@ if generate_clicked:
                                 settings,
                                 minimum_unique_players=1,
                                 universal_core_player_ids=trusted_core_ids,
+                                special_teams_settings=special_teams_settings,
                             )
                             effective_minimum_unique = 1
                             generation_warning = add_generation_warning(generation_warning, (
@@ -1883,7 +2572,7 @@ if generate_clicked:
                 )
             if slate.contest_format == ContestFormat.SINGLE_GAME and lineup_count > 1:
                 quality_scenario_analysis = simulate_lineups(
-                    lineups, simulations=1_000
+                    lineups, simulations=PORTFOLIO_SELECTION_SIMULATIONS
                 )
                 best_p90 = max(item.p90 for item in quality_scenario_analysis)
                 competitive = sum(
@@ -2000,7 +2689,7 @@ if generate_clicked:
                     shadow_lineups = ()
             status.update(label="Portfolio ready", state="complete", expanded=False)
         lineup_settings = {
-            "strategy_version": "tournament-defaults-v5",
+            "strategy_version": "tournament-defaults-v6",
             "projection_model_version": (
                 st.session_state.get("projection_key", (None,))[0]
                 if st.session_state.get("projection_key") else None
@@ -2018,6 +2707,9 @@ if generate_clicked:
                 "markets": item.markets,
             } for item in prop_adjustments),
             "locked_players": tuple(sorted(players[player_id].name for player_id in locked_ids)),
+            "required_portfolio_players": tuple(sorted(
+                players[player_id].name for player_id in required_once_ids
+            )),
             "excluded_players": tuple(sorted(
                 players[player_id].name for player_id in effective_excluded_ids
             )),
@@ -2050,6 +2742,36 @@ if generate_clicked:
             "nfl_snaps_through_week": (
                 st.session_state.get("historical_data_health", {}).get("snap_week")
                 if slate.sport == Sport.NFL else None
+            ),
+            "nfl_stats_used_through_week": (
+                min(
+                    st.session_state.get("historical_data_health", {}).get("stats_week"),
+                    st.session_state.get("historical_data_health", {}).get("target_week") - 1,
+                )
+                if slate.sport == Sport.NFL
+                and isinstance(
+                    st.session_state.get("historical_data_health", {}).get("stats_week"),
+                    int,
+                )
+                and isinstance(
+                    st.session_state.get("historical_data_health", {}).get("target_week"),
+                    int,
+                ) else None
+            ),
+            "nfl_snaps_used_through_week": (
+                min(
+                    st.session_state.get("historical_data_health", {}).get("snap_week"),
+                    st.session_state.get("historical_data_health", {}).get("target_week") - 1,
+                )
+                if slate.sport == Sport.NFL
+                and isinstance(
+                    st.session_state.get("historical_data_health", {}).get("snap_week"),
+                    int,
+                )
+                and isinstance(
+                    st.session_state.get("historical_data_health", {}).get("target_week"),
+                    int,
+                ) else None
             ),
             "cfb_game_lines_team_coverage": (
                 len(cfb_game_environments) / max(1, len(slate.teams))
@@ -2088,6 +2810,7 @@ if generate_clicked:
                     "verified_projection": item.verified_projection,
                     "expected_role": item.expected_role,
                     "role_note": item.role_note,
+                    "alignment": item.alignment,
                 }
                 for item in live_context
                 if item.platform_id in players
@@ -2126,6 +2849,19 @@ if generate_clicked:
                 for player_id, limit in effective_exposure_limits
                 if player_id in players
             ),
+            "secondary_role_players": tuple(sorted(
+                players[player_id].name
+                for player_id in secondary_role_ids
+                if player_id in players
+            )),
+            "maximum_secondary_role_players_per_lineup": (
+                1 if slate.sport == Sport.NFL
+                and slate.contest_format == ContestFormat.CLASSIC else None
+            ),
+            "secondary_role_upside_exception_ratio": (
+                .95 if slate.sport == Sport.NFL
+                and slate.contest_format == ContestFormat.CLASSIC else None
+            ),
             "ceiling_lineup_number": lineup_count if include_ceiling_lineup else None,
             "ownership_coverage": ownership_coverage,
             "ownership_source": ownership_source,
@@ -2151,13 +2887,35 @@ if generate_clicked:
                 else NFL_SHOWDOWN_OWNERSHIP_MODEL_VERSION
                 if ownership_source == "slate-relative estimate"
                 and slate.sport == Sport.NFL
+                else CFB_OWNERSHIP_MODEL_VERSION
+                if ownership_source == "slate-relative estimate"
+                and slate.sport == Sport.CFB
                 else None
             ),
             "ownership_penalty": effective_ownership_penalty,
+            "duplication_model_version": DUPLICATION_MODEL_VERSION,
+            "ownership_calibration": (
+                {
+                    "version": OWNERSHIP_CALIBRATION_VERSION,
+                    "applied": ownership_calibration.applied,
+                    "slate_records": ownership_calibration.slate_records,
+                    "player_samples": ownership_calibration.player_samples,
+                    "position_adjustments": ownership_calibration.position_adjustments,
+                }
+                if ownership_calibration is not None else None
+            ),
             "maximum_fragile_players_per_lineup": (
-                2 if slate.contest_format == ContestFormat.CLASSIC
+                recommended_cfb_maximum_fragile_players(slate.platform)
+                if slate.sport == Sport.CFB
+                and slate.contest_format == ContestFormat.CLASSIC
+                else 2 if slate.contest_format == ContestFormat.CLASSIC
                 else 1
             ),
+            "cfb_fragile_players": tuple(sorted(
+                players[player_id].name
+                for player_id in cfb_fragile_ids
+                if player_id in players
+            )),
             "lineup_risk_profiles": (
                 ("balanced", "upside", "ceiling")
                 if slate.sport == Sport.CFB and lineup_count == 3 and include_ceiling_lineup
@@ -2174,10 +2932,16 @@ if generate_clicked:
                     and slate.platform == Platform.DRAFTKINGS else 0
                 ),
                 "minimum_projection_ratio": (
-                    .75 if slate.sport == Sport.CFB and lineup_count == 3 else 0
+                    recommended_cfb_minimum_projection_ratio(
+                        slate.platform, lineup_count
+                    ) if slate.sport == Sport.CFB
+                    else 0
                 ),
                 "require_qb_stack": require_qb_stack,
                 "require_opponent_bring_back": require_bring_back,
+                "minimum_portfolio_bring_backs": (
+                    1 if slate.sport == Sport.NFL and require_qb_stack else 0
+                ),
                 "minimum_stack_projection": 7 if require_qb_stack else 0,
                 "minimum_bring_back_projection": 7 if require_qb_stack and require_bring_back else 0,
                 "second_tight_end_minimum_projection": (
@@ -2202,10 +2966,13 @@ if generate_clicked:
                 "minimum_multiplier_ceiling": 18,
                 "minimum_quarterbacks": 1,
             })
-        scenario_analysis = (
-            quality_scenario_analysis
-            if quality_scenario_analysis else simulate_lineups(lineups)
+        scenario_analysis = simulate_lineups(
+            lineups, simulations=FINAL_REVIEW_SIMULATIONS
         )
+        lineup_settings["portfolio_selection_simulations"] = (
+            PORTFOLIO_SELECTION_SIMULATIONS
+        )
+        lineup_settings["final_review_simulations"] = FINAL_REVIEW_SIMULATIONS
         lineup_settings["scenario_analysis"] = [
             {
                 "lineup_number": item.lineup_number,
@@ -2247,6 +3014,12 @@ if generate_clicked:
             ] = snapshot
         if lines_snapshot := st.session_state.get("cfb_lines_content"):
             input_snapshots["cfb-game-lines.csv"] = lines_snapshot
+        if cfb_weekly_snapshot := st.session_state.get(
+            "cfb_weekly_context_snapshot"
+        ):
+            input_snapshots["cfb-weekly-context.json"] = cfb_weekly_snapshot
+        if cfb_news_snapshot := st.session_state.get("cfb_news_snapshot"):
+            input_snapshots["cfb-team-news.json"] = cfb_news_snapshot
         if ownership_snapshot := st.session_state.get("ownership_content"):
             input_snapshots["uploaded-ownership.csv"] = ownership_snapshot
         if consensus_snapshot := st.session_state.get("external_projection_content"):
@@ -2270,6 +3043,12 @@ if generate_clicked:
             input_snapshots["final-status.csv"] = final_status_snapshot
         if weekly_snapshot := st.session_state.get("weekly_context_snapshot"):
             input_snapshots["weekly-context.json"] = weekly_snapshot
+        if st.session_state.get("defensive_matchup_profiles"):
+            input_snapshots["defensive-matchups.json"] = defensive_matchup_snapshot(
+                tuple(st.session_state["defensive_matchup_profiles"]),
+                tuple(st.session_state.get("defensive_matchup_adjustments", ())),
+                tuple(st.session_state.get("wr_cb_matchups", ())),
+            )
         if news_snapshot := st.session_state.get("nfl_news_snapshot"):
             input_snapshots["nfl-news-candidates.json"] = news_snapshot
         run_archive = build_run_archive(

@@ -44,10 +44,29 @@ class SingleGameTests(unittest.TestCase):
         self.assertTrue(all(player.multiplier_salary for player in self.fd.players))
 
     def test_tournament_default_allows_two_special_teams_players(self) -> None:
-        self.assertEqual(DEFAULT_SHOWDOWN_MAX_KICKERS_AND_DEFENSES, 2)
+        self.assertEqual(DEFAULT_SHOWDOWN_MAX_KICKERS_AND_DEFENSES, 3)
 
     def test_tournament_default_allows_five_one_game_scripts(self) -> None:
         self.assertEqual(DEFAULT_SHOWDOWN_MAX_PLAYERS_PER_TEAM, 5)
+
+    def test_special_teams_build_can_leave_salary_and_use_two_specialists(self) -> None:
+        projections = build_platform_average_projections(self.dk)
+        lineup = optimize_single_game_lineup(
+            self.dk,
+            match_projections(self.dk, projections),
+            settings=SingleGameOptimizationSettings(
+                multiplier_positions=frozenset(Position),
+                minimum_kickers_and_defenses=2,
+                maximum_kickers_and_defenses=2,
+                minimum_salary_remaining=2_500,
+            ),
+        )
+
+        self.assertGreaterEqual(lineup.salary_cap - lineup.salary, 2_500)
+        self.assertEqual(sum(
+            entry.player.primary_position in {Position.K, Position.DST}
+            for entry in lineup.entries
+        ), 2)
 
     def test_optimizes_both_single_game_formats(self) -> None:
         for slate, cap, multiplier_slot in ((self.dk, 50_000, "CPT"), (self.fd, 60_000, "MVP")):
@@ -59,6 +78,73 @@ class SingleGameTests(unittest.TestCase):
                 self.assertLessEqual(lineup.salary, cap)
                 self.assertEqual(len({entry.player.name for entry in lineup.entries}), 6)
                 self.assertEqual(len({entry.player.team for entry in lineup.entries}), 2)
+
+    def test_showdown_lock_requires_player_in_every_generated_lineup(self) -> None:
+        projections = build_platform_average_projections(self.dk)
+        matches = match_projections(self.dk, projections)
+        locked_id = max(
+            matches.by_player_id,
+            key=lambda player_id: matches.by_player_id[player_id].projected_points,
+        )
+
+        lineups = generate_single_game_lineups(
+            self.dk,
+            matches,
+            3,
+            minimum_unique_players=1,
+            maximum_player_exposure=.34,
+            settings=SingleGameOptimizationSettings(
+                locked_player_ids=frozenset({locked_id}),
+            ),
+        )
+
+        self.assertEqual(len(lineups), 3)
+        self.assertTrue(all(
+            locked_id in {entry.player.platform_id for entry in lineup.entries}
+            for lineup in lineups
+        ))
+
+    def test_showdown_lock_cannot_also_be_excluded(self) -> None:
+        with self.assertRaisesRegex(ValueError, "locked players"):
+            SingleGameOptimizationSettings(
+                locked_player_ids=frozenset({"player"}),
+                excluded_player_ids=frozenset({"player"}),
+            )
+
+    def test_showdown_player_can_be_required_once_without_full_lock(self) -> None:
+        projections = build_platform_average_projections(self.dk)
+        matches = match_projections(self.dk, projections)
+        required_id = sorted(
+            matches.by_player_id,
+            key=lambda player_id: matches.by_player_id[player_id].projected_points,
+            reverse=True,
+        )[6]
+
+        lineups = generate_single_game_lineups(
+            self.dk,
+            matches,
+            3,
+            minimum_unique_players=1,
+            settings=SingleGameOptimizationSettings(
+                required_portfolio_player_ids=frozenset({required_id}),
+            ),
+        )
+
+        appearances = sum(
+            entry.player.platform_id == required_id
+            for lineup in lineups
+            for entry in lineup.entries
+        )
+        self.assertEqual(len(lineups), 3)
+        self.assertGreaterEqual(appearances, 1)
+        self.assertLess(appearances, 3)
+
+    def test_portfolio_required_player_cannot_be_excluded(self) -> None:
+        with self.assertRaisesRegex(ValueError, "portfolio-required players"):
+            SingleGameOptimizationSettings(
+                required_portfolio_player_ids=frozenset({"player"}),
+                excluded_player_ids=frozenset({"player"}),
+            )
 
     def test_single_game_lineup_passes_preflight(self) -> None:
         projections = build_platform_average_projections(self.fd)
@@ -434,6 +520,60 @@ class SingleGameTests(unittest.TestCase):
             item.p90 for item in simulate_lineups(lineups, simulations=1_000)
         ]
         self.assertGreaterEqual(min(simulated_p90), max(simulated_p90) * .80)
+
+    def test_joint_showdown_portfolio_represents_required_player(self) -> None:
+        projections = build_platform_average_projections(self.dk)
+        matches = match_projections(self.dk, projections)
+        required_id = sorted(
+            matches.by_player_id,
+            key=lambda player_id: matches.by_player_id[player_id].projected_points,
+            reverse=True,
+        )[6]
+
+        lineups = generate_single_game_3max_portfolio(
+            self.dk,
+            matches,
+            SingleGameOptimizationSettings(
+                minimum_quarterbacks=1,
+                maximum_players_per_team=5,
+                required_portfolio_player_ids=frozenset({required_id}),
+            ),
+            minimum_p90_ratio=.65,
+        )
+
+        self.assertTrue(any(
+            required_id in {entry.player.platform_id for entry in lineup.entries}
+            for lineup in lineups
+        ))
+
+    def test_joint_showdown_portfolio_caps_special_teams_script_once(self) -> None:
+        projections = build_platform_average_projections(self.dk)
+        matches = match_projections(self.dk, projections)
+        settings = SingleGameOptimizationSettings(
+            minimum_quarterbacks=1,
+            maximum_players_per_team=5,
+            maximum_kickers_and_defenses=2,
+        )
+        special_settings = replace(
+            settings,
+            multiplier_positions=frozenset(Position),
+            minimum_kickers_and_defenses=2,
+            minimum_salary_remaining=2_500,
+        )
+
+        lineups = generate_single_game_3max_portfolio(
+            self.dk,
+            matches,
+            settings,
+            minimum_p90_ratio=.65,
+            special_teams_settings=special_settings,
+        )
+        analyses = simulate_lineups(lineups, simulations=500)
+
+        self.assertLessEqual(sum(
+            item.script_type == "low_scoring_special_teams"
+            for item in analyses
+        ), 1)
 
     def test_rejects_invalid_portfolio_p90_ratio(self) -> None:
         projections = build_platform_average_projections(self.dk)

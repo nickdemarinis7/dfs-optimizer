@@ -26,6 +26,9 @@ class ClassicOptimizationSettings:
     player_exposure_limits: tuple[tuple[str, float], ...] = ()
     fragile_player_ids: frozenset[str] = frozenset()
     maximum_fragile_players: int | None = None
+    secondary_role_player_ids: frozenset[str] = frozenset()
+    maximum_secondary_role_players: int | None = None
+    secondary_role_upside_exception_ratio: float = .95
     qb_stack_size: int = 0
     require_opponent_bring_back: bool = False
     avoid_dst_opponents: bool = True
@@ -36,6 +39,7 @@ class ClassicOptimizationSettings:
     minimum_stack_ceiling: float = 0.0
     minimum_bring_back_ceiling: float = 0.0
     unique_primary_stacks: bool = False
+    minimum_portfolio_bring_backs: int = 0
     minimum_quarterbacks: int = 0
     minimum_projected_points: float = 0.0
     maximum_bust_risk_players: int | None = None
@@ -62,6 +66,15 @@ class ClassicOptimizationSettings:
             raise ValueError("a locked player cannot have a player-specific exposure limit")
         if self.maximum_fragile_players is not None and self.maximum_fragile_players < 0:
             raise ValueError("maximum_fragile_players cannot be negative")
+        if (
+            self.maximum_secondary_role_players is not None
+            and self.maximum_secondary_role_players < 0
+        ):
+            raise ValueError("maximum secondary-role players cannot be negative")
+        if not 0 <= self.secondary_role_upside_exception_ratio <= 1:
+            raise ValueError(
+                "secondary-role upside exception ratio must be between 0 and 1"
+            )
         if self.qb_stack_size not in (0, 1, 2):
             raise ValueError("qb_stack_size must be 0, 1, or 2")
         if not 0 <= self.ceiling_weight <= 1:
@@ -76,6 +89,8 @@ class ClassicOptimizationSettings:
             raise ValueError("minimum stack and bring-back ceilings cannot be negative")
         if self.minimum_quarterbacks < 0:
             raise ValueError("minimum_quarterbacks cannot be negative")
+        if not 0 <= self.minimum_portfolio_bring_backs <= 3:
+            raise ValueError("minimum portfolio bring-backs must be between 0 and 3")
         if self.minimum_projected_points < 0:
             raise ValueError("minimum_projected_points cannot be negative")
         if self.maximum_bust_risk_players is not None and self.maximum_bust_risk_players < 0:
@@ -239,21 +254,27 @@ def generate_classic_3max_portfolio(
     minimum_unique_players: int = 3,
     maximum_player_appearances: int = 2,
     maximum_dst_appearances: int = 1,
-    candidate_count: int = 8,
+    candidate_count: int = 12,
     minimum_projection_ratio: float = .92,
+    minimum_fallback_projection_ratio: float = 0.0,
     candidate_diagnostics: dict | None = None,
 ) -> tuple[OptimizedLineup, ...]:
     """Select two balanced lineups and one ceiling lineup as a single portfolio.
 
-    Eight candidates per objective gives the joint selector sixteen distinct
-    constructions to choose from.  The previous twenty-per-objective search
-    could launch forty sequential CP-SAT solves for only three final entries,
-    causing multi-minute waits with little practical portfolio benefit.
+    Twelve candidates per objective provides enough construction diversity for
+    the strict portfolio quality floor across refreshed real NFL player pools.
+    Smaller searches could force a weak fallback, while twenty could launch
+    forty sequential CP-SAT solves for only three entries and cause multi-minute
+    waits.
     """
     if candidate_count < 3:
         raise ValueError("candidate_count must be at least 3")
     if not 0 <= minimum_projection_ratio <= 1:
         raise ValueError("minimum_projection_ratio must be between 0 and 1")
+    if not 0 <= minimum_fallback_projection_ratio <= minimum_projection_ratio:
+        raise ValueError(
+            "minimum fallback projection ratio must be between 0 and the strict ratio"
+        )
     rules = classic_rules_for(slate.platform, slate.sport)
     balanced_settings = replace(
         settings,
@@ -292,6 +313,14 @@ def generate_classic_3max_portfolio(
         (balanced_settings, candidate_count),
         (ceiling_bring_back_settings, candidate_count),
     ]
+    if settings.minimum_portfolio_bring_backs:
+        # Seed a small pool of correlated game constructions. The final joint
+        # selector, rather than every individual lineup, decides how many are
+        # useful so a ceiling lineup may still omit a bring-back.
+        candidate_searches.append((
+            replace(balanced_settings, require_opponent_bring_back=True),
+            max(3, settings.minimum_portfolio_bring_backs),
+        ))
     if settings.require_opponent_bring_back:
         # Add a small alternative pool rather than replacing the normal
         # ceiling search. This preserves strong bring-back constructions while
@@ -316,6 +345,49 @@ def generate_classic_3max_portfolio(
         ):
             ids = frozenset(entry.player.platform_id for entry in lineup.entries)
             candidates_by_ids.setdefault(ids, lineup)
+    # Sequential objective searches can repeatedly recycle the same salary-
+    # efficient core and omit legitimate slate-winning ceilings entirely.
+    # Seed a small number of the strongest omitted skill players so the joint
+    # portfolio selector—not candidate availability—decides whether to use
+    # them. This targets coverage without another full candidate search.
+    represented_ids = set().union(*candidates_by_ids) if candidates_by_ids else set()
+    high_ceiling_omissions = sorted(
+        (
+            (player, projection_matches.by_player_id[player.platform_id])
+            for player in slate.players
+            if player.platform_id in projection_matches.by_player_id
+            and player.platform_id not in settings.excluded_player_ids
+            and player.platform_id not in represented_ids
+            and player.primary_position in {Position.RB, Position.WR, Position.TE}
+        ),
+        key=lambda item: (
+            item[1].ceiling or item[1].projected_points,
+            item[1].projected_points,
+        ),
+        reverse=True,
+    )[:6]
+    for player, _ in high_ceiling_omissions:
+        try:
+            seeded_settings = replace(
+                ceiling_settings,
+                locked_player_ids=(
+                    ceiling_settings.locked_player_ids | {player.platform_id}
+                ),
+                limited_player_ids=(
+                    ceiling_settings.limited_player_ids - {player.platform_id}
+                ),
+                player_exposure_limits=tuple(
+                    item for item in ceiling_settings.player_exposure_limits
+                    if item[0] != player.platform_id
+                ),
+            )
+            lineup = _optimize_classic_lineup(
+                slate, projection_matches, rules, seeded_settings, (), (), {}
+            )
+        except (LineupOptimizationError, ValueError):
+            continue
+        ids = frozenset(entry.player.platform_id for entry in lineup.entries)
+        candidates_by_ids.setdefault(ids, lineup)
     candidates = tuple(candidates_by_ids.values())
     if len(candidates) < 3:
         raise LineupOptimizationError(
@@ -359,10 +431,21 @@ def generate_classic_3max_portfolio(
     projection_floor = max(
         lineup.projected_points for lineup in candidates
     ) * minimum_projection_ratio
-    from dfs_optimizer.services.scenarios import simulate_lineups
-    scenario_analysis = simulate_lineups(candidates, simulations=750)
+    fallback_projection_floor = max(
+        lineup.projected_points for lineup in candidates
+    ) * minimum_fallback_projection_ratio
+    from dfs_optimizer.services.scenarios import (
+        PORTFOLIO_SELECTION_SIMULATIONS,
+        simulate_lineups,
+    )
+    scenario_analysis = simulate_lineups(
+        candidates, simulations=PORTFOLIO_SELECTION_SIMULATIONS
+    )
+    maximum_scenario_p90 = max(item.p90 for item in scenario_analysis)
 
     model = cp_model.CpModel()
+    enforce_projection_floor = model.new_bool_var("enforce_projection_floor")
+    model.add_assumption(enforce_projection_floor)
     balanced = [model.new_bool_var(f"balanced_{index}") for index in range(len(candidates))]
     ceiling = [model.new_bool_var(f"ceiling_{index}") for index in range(len(candidates))]
     selected = []
@@ -383,6 +466,19 @@ def generate_classic_3max_portfolio(
             }
             for entry in lineup.entries
         )
+        secondary_role_count = sum(
+            entry.player.platform_id in settings.secondary_role_player_ids
+            for entry in lineup.entries
+        )
+        if not _secondary_role_lineup_allowed(
+            secondary_role_count,
+            scenario_analysis[index].p90,
+            maximum_scenario_p90,
+            settings.maximum_secondary_role_players,
+            settings.secondary_role_upside_exception_ratio,
+        ):
+            model.add(balanced[index] == 0)
+            model.add(ceiling[index] == 0)
         if settings.require_opponent_bring_back and not has_bring_back:
             model.add(balanced[index] == 0)
         balanced_bust_count = sum(
@@ -423,10 +519,27 @@ def generate_classic_3max_portfolio(
             model.add(ceiling[index] == 0)
         chosen = model.new_bool_var(f"selected_{index}")
         model.add(chosen == balanced[index] + ceiling[index])
+        if lineup.projected_points < fallback_projection_floor:
+            model.add(chosen == 0)
+        if lineup.projected_points < projection_floor:
+            model.add(chosen == 0).only_enforce_if(enforce_projection_floor)
         selected.append(chosen)
         player_sets.append({entry.player.platform_id for entry in lineup.entries})
     model.add(sum(balanced) == 2)
     model.add(sum(ceiling) == 1)
+    if settings.minimum_portfolio_bring_backs:
+        bring_back_candidates = [
+            selected[index]
+            for index, lineup in enumerate(candidates)
+            if _has_opponent_bring_back(lineup)
+        ]
+        if len(bring_back_candidates) < settings.minimum_portfolio_bring_backs:
+            raise LineupOptimizationError(
+                "not enough opponent bring-back candidates for the requested portfolio"
+            )
+        model.add(
+            sum(bring_back_candidates) >= settings.minimum_portfolio_bring_backs
+        )
 
     all_player_ids = set().union(*player_sets)
     for player_id in all_player_ids - settings.locked_player_ids:
@@ -501,6 +614,16 @@ def generate_classic_3max_portfolio(
     solver.parameters.max_time_in_seconds = CLASSIC_SOLVER_TIME_LIMIT_SECONDS
     solver.parameters.relative_gap_limit = CLASSIC_SOLVER_RELATIVE_GAP
     status = solver.solve(model)
+    projection_floor_relaxed = False
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        # The quality floor is strict on the first pass. If exposure,
+        # uniqueness, stack, and bring-back requirements make a complete
+        # portfolio impossible, retry once and preserve the existing quality
+        # shortfall penalty. Record the fallback so it can never be silent.
+        model.clear_assumptions()
+        model.add(enforce_projection_floor == 0)
+        status = solver.solve(model)
+        projection_floor_relaxed = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise LineupOptimizationError(
             "no three-lineup portfolio satisfies the exposure and uniqueness constraints"
@@ -512,11 +635,30 @@ def generate_classic_3max_portfolio(
         candidates[index] for index in range(len(candidates)) if solver.value(ceiling[index])
     )
     if candidate_diagnostics is not None:
+        candidate_diagnostics["projection_floor"] = projection_floor
+        candidate_diagnostics["fallback_projection_floor"] = fallback_projection_floor
+        candidate_diagnostics["projection_floor_relaxed"] = projection_floor_relaxed
         candidate_diagnostics["selected_projection_range"] = (
             min(lineup.projected_points for lineup in balanced_lineups + [ceiling_lineup]),
             max(lineup.projected_points for lineup in balanced_lineups + [ceiling_lineup]),
         )
     return tuple(balanced_lineups + [ceiling_lineup])
+
+
+def _secondary_role_lineup_allowed(
+    secondary_role_count: int,
+    lineup_p90: float,
+    maximum_p90: float,
+    maximum_secondary_role_players: int | None,
+    upside_exception_ratio: float,
+) -> bool:
+    """Keep clustered role risk only when the lineup has elite simulated upside."""
+    if (
+        maximum_secondary_role_players is None
+        or secondary_role_count <= maximum_secondary_role_players
+    ):
+        return True
+    return lineup_p90 >= maximum_p90 * upside_exception_ratio
 
 
 def _optimize_classic_lineup(
@@ -737,10 +879,15 @@ def _optimize_classic_lineup(
         player.platform_id: index for index, player in enumerate(projected_players)
     }
     for quarterback_id, teammate_id, opponent_id in prior_stack_combinations:
-        combination = (quarterback_id, teammate_id, opponent_id)
+        combination = tuple(
+            player_id
+            for player_id in (quarterback_id, teammate_id, opponent_id)
+            if player_id
+        )
         if all(player_id in player_indexes for player_id in combination):
             model.add(
-                sum(selected[player_indexes[player_id]] for player_id in combination) <= 2
+                sum(selected[player_indexes[player_id]] for player_id in combination)
+                <= len(combination) - 1
             )
 
     model.add(
@@ -882,8 +1029,24 @@ def _stack_combinations(lineup: OptimizedLineup) -> tuple[tuple[str, str, str], 
         if entry.player.team == quarterback.opponent
         and entry.player.primary_position in {Position.RB, Position.WR, Position.TE}
     ]
+    # An empty opponent field still identifies the primary QB + teammate
+    # stack. Previously, no-bring-back lineups returned no combinations at
+    # all, allowing the same passing stack to repeat across a portfolio.
+    opponent_ids = opponents or [""]
     return tuple(
         (quarterback.platform_id, teammate_id, opponent_id)
         for teammate_id in teammates
-        for opponent_id in opponents
+        for opponent_id in opponent_ids
+    )
+
+
+def _has_opponent_bring_back(lineup: OptimizedLineup) -> bool:
+    quarterback = next(
+        (entry.player for entry in lineup.entries if entry.player.primary_position == Position.QB),
+        None,
+    )
+    return quarterback is not None and any(
+        entry.player.team == quarterback.opponent
+        and entry.player.primary_position in {Position.RB, Position.WR, Position.TE}
+        for entry in lineup.entries
     )

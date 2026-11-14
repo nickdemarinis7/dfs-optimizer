@@ -20,10 +20,18 @@ from .cfb_projections import (
     apply_cfb_game_lines,
     build_cfb_projections_from_file,
     restore_verified_cfb_starters,
+    estimate_cfb_ownership,
+)
+from .cfb_weekly_context import (
+    apply_cfb_weekly_context,
+    load_cfb_weekly_context_snapshot,
 )
 from .confidence import apply_projection_confidence
+from .opportunity import apply_opportunity_risk
+from .ownership import apply_saved_ownership_calibration
 from .player_context import PlayerContext
 from .projections import apply_uploaded_ownership
+from .role_adjustments import apply_current_role_adjustments
 from .slates import load_uploaded_salary_file
 
 
@@ -114,6 +122,10 @@ def replay_run_archive(content: bytes | str | Path) -> ArchiveReplayReport:
             archive.read("inputs/uploaded-ownership.csv")
             if "inputs/uploaded-ownership.csv" in archive.namelist() else None
         )
+        weekly_content = (
+            archive.read("inputs/cfb-weekly-context.json")
+            if "inputs/cfb-weekly-context.json" in archive.namelist() else None
+        )
         if settings.get("ownership_source") == "uploaded" and ownership_content is None:
             return ArchiveReplayReport(
                 True, (), False,
@@ -132,11 +144,24 @@ def replay_run_archive(content: bytes | str | Path) -> ArchiveReplayReport:
         rebuilt = build_cfb_projections_from_file(slate, history_path, target_week)
     if lines_content:
         rebuilt, _ = apply_cfb_game_lines(slate, rebuilt, lines_content)
+    if weekly_content:
+        weekly_context, _ = load_cfb_weekly_context_snapshot(weekly_content)
+        rebuilt, _ = apply_cfb_weekly_context(
+            slate, rebuilt, weekly_context
+        )
     contexts = _contexts_from_settings(slate, settings)
     rebuilt = restore_verified_cfb_starters(slate, rebuilt, contexts)
+    rebuilt, _ = apply_current_role_adjustments(slate, rebuilt, contexts)
+    rebuilt, _ = apply_opportunity_risk(slate, rebuilt, contexts)
     if ownership_content:
         rebuilt, _ = apply_uploaded_ownership(
             slate, rebuilt, "uploaded-ownership.csv", ownership_content
+        )
+    else:
+        rebuilt = estimate_cfb_ownership(slate, rebuilt)
+        calibration = settings.get("ownership_calibration") or {}
+        rebuilt = apply_saved_ownership_calibration(
+            slate, rebuilt, calibration.get("position_adjustments", ())
         )
     context_age = None
     checked_at = settings.get("player_context_checked_at")
@@ -256,6 +281,8 @@ def _contexts_from_settings(slate, settings) -> tuple[PlayerContext, ...]:
             item.get("verified_projection"),
             item.get("expected_role"),
             item.get("role_note"),
+            False,
+            item.get("alignment"),
         ))
     return tuple(contexts)
 
@@ -275,6 +302,13 @@ def _rebuild_lineups(slate, projections, settings):
         excluded_player_ids=ids(settings.get("excluded_players", ())),
         limited_player_ids=ids(settings.get("maximum_once_players", ())),
         player_exposure_limits=exposure_limits,
+        secondary_role_player_ids=ids(settings.get("secondary_role_players", ())),
+        maximum_secondary_role_players=settings.get(
+            "maximum_secondary_role_players_per_lineup"
+        ),
+        secondary_role_upside_exception_ratio=float(
+            settings.get("secondary_role_upside_exception_ratio") or .95
+        ),
         maximum_fragile_players=settings.get("maximum_fragile_players_per_lineup"),
         qb_stack_size=1 if settings.get("require_qb_stack") else 0,
         require_opponent_bring_back=bool(settings.get("require_opponent_bring_back")),
@@ -289,6 +323,9 @@ def _rebuild_lineups(slate, projections, settings):
             12 if settings.get("require_opponent_bring_back") else 0
         ),
         unique_primary_stacks=bool(settings.get("require_qb_stack")),
+        minimum_portfolio_bring_backs=int(
+            settings.get("minimum_portfolio_bring_backs") or 0
+        ),
     )
     count = int(settings.get("lineups") or 1)
     include_ceiling = settings.get("ceiling_lineup_number") is not None

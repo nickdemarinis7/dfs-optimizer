@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
@@ -51,6 +52,12 @@ class StreamlitAppTests(unittest.TestCase):
         app.session_state["slate"] = slate
         app.session_state["projections"] = projections
         app.session_state["base_projections"] = projections
+        automatic_key = (hash(slate), slate.contest_format.value)
+        checked_at = datetime.now(timezone.utc)
+        app.session_state["automatic_context_key"] = automatic_key
+        app.session_state["automatic_news_key"] = automatic_key
+        app.session_state["player_context_last_attempted_at"] = checked_at
+        app.session_state["nfl_news_last_attempted_at"] = checked_at
 
         app.switch_page("app_pages/build.py").run(timeout=10)
 

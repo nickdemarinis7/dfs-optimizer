@@ -8,6 +8,7 @@ from dfs_optimizer.importers import import_salary_csv
 from dfs_optimizer.models import ContestFormat, Platform, Sport
 from dfs_optimizer.projections import build_platform_average_projections
 from dfs_optimizer.services.ownership import (
+    calibrate_estimated_ownership,
     estimate_nfl_classic_ownership,
     estimate_nfl_showdown_ownership,
 )
@@ -27,6 +28,51 @@ def make_single_game_slate(platform: Platform):
 
 
 class NFLOwnershipEstimateTests(unittest.TestCase):
+    def test_calibration_never_crosses_platform_or_format(self) -> None:
+        slate, projections = make_single_game_slate(Platform.DRAFTKINGS)
+        estimated = estimate_nfl_showdown_ownership(slate, projections)
+        rows = tuple({
+            "position": "WR", "projected_ownership": 20,
+            "actual_ownership": 30,
+        } for _ in range(24))
+        records = (
+            {"platform": "fanduel", "sport": "nfl",
+             "contest_format": "single_game", "player_calibration": rows},
+            {"platform": "draftkings", "sport": "nfl",
+             "contest_format": "classic", "player_calibration": rows},
+        )
+
+        unchanged, report = calibrate_estimated_ownership(
+            slate, estimated, records
+        )
+
+        self.assertFalse(report.applied)
+        self.assertEqual(report.slate_records, 0)
+        self.assertEqual(unchanged, estimated)
+
+    def test_calibration_waits_for_samples_and_preserves_roster_total(self) -> None:
+        slate, projections = make_single_game_slate(Platform.DRAFTKINGS)
+        estimated = estimate_nfl_showdown_ownership(slate, projections)
+        rows = tuple({
+            "position": "WR", "projected_ownership": 20,
+            "actual_ownership": 30,
+        } for _ in range(24))
+        records = ({
+            "platform": "draftkings", "sport": "nfl",
+            "contest_format": "single_game", "player_calibration": rows,
+        },)
+
+        calibrated, report = calibrate_estimated_ownership(
+            slate, estimated, records
+        )
+
+        self.assertTrue(report.applied)
+        self.assertEqual(report.player_samples, 24)
+        self.assertAlmostEqual(
+            sum(item.projected_ownership or 0 for item in calibrated), 600,
+            delta=.15,
+        )
+
     def test_scales_classic_estimates_to_nine_roster_slots(self) -> None:
         slate = import_salary_csv(next((ROOT / "samples").glob("*134747-players-list.csv")))
         projections = build_platform_average_projections(slate)
