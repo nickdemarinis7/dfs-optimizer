@@ -15,14 +15,17 @@ from dfs_optimizer.models import Slate
 _SCHEDULE_TEAM_ALIASES = {"JAC": "JAX", "LAR": "LA"}
 
 
+def nflverse_team_code(team: str) -> str:
+    return _SCHEDULE_TEAM_ALIASES.get(team, team)
+
+
 def _normalize_matchup(matchup: str) -> str:
     raw_matchup = matchup.strip().upper().split()[0]
     if "@" not in raw_matchup:
         return raw_matchup
     away, home = raw_matchup.split("@", 1)
     return (
-        f"{_SCHEDULE_TEAM_ALIASES.get(away, away)}@"
-        f"{_SCHEDULE_TEAM_ALIASES.get(home, home)}"
+        f"{nflverse_team_code(away)}@{nflverse_team_code(home)}"
     )
 
 

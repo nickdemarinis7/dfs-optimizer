@@ -6,9 +6,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate
+from dfs_optimizer.data_sources.nfl_inactives import NFLFinalStatusReport
 from dfs_optimizer.services.player_context import (
     PlayerContext,
     apply_final_status_overrides,
+    apply_nfl_final_status_report,
     final_status_csv_template,
     import_final_status_csv,
     import_player_context_csv,
@@ -101,6 +103,42 @@ class PlayerContextTests(unittest.TestCase):
         self.assertFalse(merged["wr"].active)
         self.assertEqual(merged["wr"].expected_role, "expanded")
         self.assertIn("wr", summary.unavailable_player_ids)
+
+    def test_live_final_report_clears_active_questionable_only(self) -> None:
+        players = (
+            Player("gould", "Anthony Gould", Position.WR, (Position.FLEX,),
+                   3000, "IND", "HOU", "IND@HOU"),
+            Player("leonard", "Riley Leonard", Position.QB, (Position.FLEX,),
+                   6000, "IND", "HOU", "IND@HOU"),
+            Player("reserve", "Practice Receiver", Position.WR, (Position.FLEX,),
+                   200, "IND", "HOU", "IND@HOU"),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, players,
+            "DKSalaries.csv",
+        )
+        contexts = (
+            PlayerContext("gould", 1, "Questionable", "Full", True,
+                          injury_reported=True),
+            PlayerContext("leonard", 3, None, None, True),
+            PlayerContext("reserve", 99, "PRACTICE SQUAD", None, False,
+                          expected_role="limited"),
+        )
+        report = NFLFinalStatusReport(
+            frozenset({"IND", "HOU"}), (("Riley Leonard", "IND"),)
+        )
+
+        merged = {
+            item.platform_id: item
+            for item in apply_nfl_final_status_report(slate, contexts, report)
+        }
+
+        self.assertEqual(merged["gould"].injury_status, "ACTIVE")
+        self.assertTrue(merged["gould"].active)
+        self.assertEqual(merged["leonard"].injury_status, "OUT")
+        self.assertFalse(merged["leonard"].active)
+        self.assertEqual(merged["reserve"].injury_status, "PRACTICE SQUAD")
+        self.assertFalse(merged["reserve"].active)
 
     def test_final_status_template_and_context_snapshot_are_auditable(self) -> None:
         template = final_status_csv_template(self.slate).decode()

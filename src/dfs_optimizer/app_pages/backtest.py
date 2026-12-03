@@ -10,7 +10,7 @@ from dfs_optimizer.app_state import restore_run_session
 from dfs_optimizer.app_ui import (
     action_guide, apply_platform_theme, compact_file_uploader, hero, page_kicker,
 )
-from dfs_optimizer.models import ContestFormat
+from dfs_optimizer.models import ContestFormat, Sport
 from dfs_optimizer.backtesting import (
     evaluate_projection_rows,
     evaluate_projections,
@@ -58,6 +58,18 @@ from dfs_optimizer.services.classic_evaluation import (
     build_classic_scorecard,
     scorecard_rows,
 )
+from dfs_optimizer.services.cfb_evaluation import evaluate_cfb_run_archive
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def _cached_cfb_evaluation(
+    run_content: bytes,
+    results_content: bytes,
+    results_filename: str,
+):
+    return evaluate_cfb_run_archive(
+        run_content, results_content, results_filename
+    )
 
 
 slate = st.session_state.get("slate")
@@ -187,10 +199,99 @@ if results_file is not None:
         st.error(str(exc), icon=":material/error:")
     else:
         submitted = ()
+        cfb_evaluation = None
         metrics = st.columns(3)
         metrics[0].metric("Field", f"{review.field_size:,}")
         metrics[1].metric("Winning score", f"{review.winning_score:.2f}")
         metrics[2].metric("Matched", f"{len(review.lineups)}/{len(lineups)}")
+
+        if slate.sport == Sport.CFB and slate.contest_format == ContestFormat.CLASSIC:
+            current_run_id = st.session_state.get("current_run_id")
+            cfb_record = next((
+                item for item in list_run_records(
+                    st.session_state.get("run_directory", "data/runs")
+                )
+                if item.run_id == current_run_id
+            ), None)
+            if cfb_record is not None:
+                try:
+                    with st.status(
+                        "Replaying this slate with today’s CFB model…",
+                        expanded=False,
+                    ):
+                        cfb_evaluation = _cached_cfb_evaluation(
+                            cfb_record.path.read_bytes(),
+                            results_file.getvalue(),
+                            results_file.name,
+                        )
+                except (KeyError, OSError, ValueError) as exc:
+                    st.info(
+                        f"Current-model CFB replay is unavailable: {exc}",
+                        icon=":material/info:",
+                    )
+                else:
+                    with st.container(border=True):
+                        st.subheader("Current-model CFB replay")
+                        st.caption(
+                            "The archived portfolio and a reconstruction using "
+                            "today’s projection, exposure, two-QB, and stacking "
+                            "logic are scored against the same final outcomes. "
+                            "Hypothetical ranks use the contest’s final score distribution."
+                        )
+                        with st.container(horizontal=True):
+                            st.metric(
+                                "Average lineup",
+                                f"{cfb_evaluation.current_average_score:.2f}",
+                                delta=f"{cfb_evaluation.average_score_change:+.2f}",
+                                border=True,
+                            )
+                            st.metric(
+                                "Best-lineup change",
+                                f"{cfb_evaluation.best_score_change:+.2f}",
+                                border=True,
+                            )
+                            st.metric(
+                                "Projection MAE",
+                                f"{cfb_evaluation.current_projection_metrics.mean_absolute_error:.2f}",
+                                delta=(
+                                    f"{cfb_evaluation.current_projection_metrics.mean_absolute_error - cfb_evaluation.original_projection_metrics.mean_absolute_error:+.2f}"
+                                ),
+                                delta_color="inverse",
+                                border=True,
+                            )
+                        comparison_rows = []
+                        for variant, portfolio in (
+                            ("Archived", cfb_evaluation.original_lineups),
+                            ("Current model", cfb_evaluation.current_lineups),
+                        ):
+                            comparison_rows.extend({
+                                "Variant": variant,
+                                "Lineup": item.lineup_number,
+                                "Score": item.score,
+                                "Approximate rank": item.approximate_rank,
+                                "Top %": item.top_percent,
+                                "QBs": item.quarterbacks,
+                                "Stacked QBs": item.stacked_quarterbacks,
+                                "Zero-point players": (
+                                    ", ".join(item.zero_point_players) or "—"
+                                ),
+                                "Players": ", ".join(item.players),
+                            } for item in portfolio)
+                        st.dataframe(
+                            pd.DataFrame(comparison_rows),
+                            column_config={
+                                "Score": st.column_config.NumberColumn(format="%.2f"),
+                                "Top %": st.column_config.NumberColumn(format="%.2f%%"),
+                            },
+                            hide_index=True,
+                            width="stretch",
+                        )
+            else:
+                st.info(
+                    "Restore the original run package to enable a current-model "
+                    "CFB replay for this slate.",
+                    icon=":material/replay:",
+                )
 
         strategy_report = analyze_winner_strategies(
             results_file.getvalue(), results_file.name, slate
@@ -777,6 +878,31 @@ if results_file is not None:
                 "actual_points": row.actual,
                 "exceeded_projection": row.actual > row.projected,
             } for row in screening_rows]
+            if cfb_evaluation is not None:
+                record["cfb_current_model_replay"] = {
+                    "archived_model_version": (
+                        cfb_evaluation.archived_model_version
+                    ),
+                    "current_model_version": cfb_evaluation.current_model_version,
+                    "original_lineup_scores": [
+                        item.score for item in cfb_evaluation.original_lineups
+                    ],
+                    "current_lineup_scores": [
+                        item.score for item in cfb_evaluation.current_lineups
+                    ],
+                    "average_score_change": cfb_evaluation.average_score_change,
+                    "best_score_change": cfb_evaluation.best_score_change,
+                    "original_projection_mae": (
+                        cfb_evaluation.original_projection_metrics.mean_absolute_error
+                    ),
+                    "current_projection_mae": (
+                        cfb_evaluation.current_projection_metrics.mean_absolute_error
+                    ),
+                    "projection_mae_change": (
+                        cfb_evaluation.current_projection_metrics.mean_absolute_error
+                        - cfb_evaluation.original_projection_metrics.mean_absolute_error
+                    ),
+                }
             if slate.contest_format == ContestFormat.SINGLE_GAME:
                 record["script_validation"] = [
                     {
@@ -866,9 +992,12 @@ for history_file in history_files or ():
         st.error(f"{history_file.name}: {exc}", icon=":material/error:")
 records = tuple(saved_records) + tuple(uploaded_records)
 if records:
-    classic_scorecard = build_classic_scorecard(records)
+    scorecard_sport = slate.sport.value if slate is not None else "nfl"
+    classic_scorecard = build_classic_scorecard(
+        records, sport=scorecard_sport
+    )
     with st.container(border=True):
-        st.subheader("NFL Classic scorecard")
+        st.subheader(f"{scorecard_sport.upper()} Classic scorecard")
         st.caption(
             "Only entries verified against the matching app run affect finish-rate "
             "metrics. Player projections can still be calibrated when no entry was submitted."
@@ -901,6 +1030,30 @@ if records:
             f"{classic_scorecard.weighted_ownership_mae:.2f}%"
             if classic_scorecard.weighted_ownership_mae is not None else "—",
         )
+        if classic_scorecard.current_model_replay_slates:
+            st.caption("Current-model replay across saved CFB slates")
+            with st.container(horizontal=True):
+                st.metric(
+                    "Replay slates",
+                    classic_scorecard.current_model_replay_slates,
+                    border=True,
+                )
+                st.metric(
+                    "Average lineup change",
+                    f"{classic_scorecard.average_current_model_score_change:+.2f}",
+                    border=True,
+                )
+                st.metric(
+                    "Best-lineup change",
+                    f"{classic_scorecard.average_current_model_best_change:+.2f}",
+                    border=True,
+                )
+                st.metric(
+                    "Projection MAE change",
+                    f"{classic_scorecard.current_model_projection_mae_change:+.2f}",
+                    delta_color="inverse",
+                    border=True,
+                )
         if classic_scorecard.data_gaps:
             for gap in classic_scorecard.data_gaps:
                 st.info(gap, icon=":material/info:")
@@ -914,6 +1067,9 @@ if records:
                     "Average top %": st.column_config.NumberColumn(format="%.2f%%"),
                     "Winner gap": st.column_config.NumberColumn(format="%.2f"),
                     "Lineup zero rate": st.column_config.NumberColumn(format="percent"),
+                    "Current average Δ": st.column_config.NumberColumn(format="%+.2f"),
+                    "Current best Δ": st.column_config.NumberColumn(format="%+.2f"),
+                    "Current MAE Δ": st.column_config.NumberColumn(format="%+.2f"),
                 },
                 hide_index=True,
                 width="stretch",
@@ -921,7 +1077,7 @@ if records:
             st.download_button(
                 "Download combined Classic history",
                 calibration_history_bytes(classic_scorecard.records),
-                "nfl-classic-calibration-history.json",
+                f"{scorecard_sport}-classic-calibration-history.json",
                 "application/json",
                 icon=":material/download:",
                 width="stretch",

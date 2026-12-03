@@ -1,0 +1,23 @@
+game_date,offense,defense,quarterback,clean_dropbacks,clean_passing_yards,pressured_dropbacks,pressured_passing_yards,game_context
+2026-11-08,LA,WAS,Matthew Stafford,34,185,11,43,
+2026-11-15,LA,ARI,Matthew Stafford,21,202,7,47,
+2026-11-25,LA,GB,Matthew Stafford,16,121,9,19,
+2026-11-15,KC,ATL,Patrick Mahomes,17,188,21,160,
+2026-11-22,KC,ARI,Patrick Mahomes,30,273,10,51,
+2026-11-26,KC,BUF,Patrick Mahomes,20,130,11,44,severe_weather
+2026-11-09,BUF,MIN,Josh Allen,21,124,17,110,
+2026-11-15,BUF,NYJ,Josh Allen,19,186,6,10,
+2026-11-22,BUF,MIA,Josh Allen,34,265,15,39,
+2026-11-26,BUF,KC,Josh Allen,16,52,10,29,severe_weather
+2026-11-08,DET,MIA,Jared Goff,19,161,10,9,
+2026-11-15,DET,NE,Jared Goff,22,165,11,138,
+2026-11-22,DET,TB,Jared Goff,17,158,13,121,
+2026-11-26,DET,CHI,Jared Goff,31,285,8,28,
+2026-11-08,TB,CHI,Baker Mayfield,25,180,11,63,
+2026-11-22,NO,CHI,Tyler Shough,31,203,20,19,
+2026-11-15,IND,MIA,Daniel Jones,17,70,8,38,
+2026-11-01,ATL,TB,Michael Penix Jr.,18,122,7,3,
+2026-10-25,CAR,TB,Bryce Young,19,138,14,25,
+2026-11-01,NE,MIA,Drake Maye,13,90,14,109,
+2026-10-25,NYJ,MIA,Geno Smith,20,245,13,42,
+2026-11-01,DEN,KC,Bo Nix,29,200,5,22,

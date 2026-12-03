@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -11,10 +12,10 @@ import pandas as pd
 import streamlit as st
 
 from dfs_optimizer.app_ui import (
-    action_guide,
     apply_platform_theme,
     compact_file_uploader,
     hero,
+    loading_state,
     optional_label,
     page_kicker,
     section_intro,
@@ -52,6 +53,7 @@ except ImportError:
 from dfs_optimizer.services.projections import (
     apply_uploaded_ownership,
     apply_uploaded_projection_consensus,
+    recent_nfl_receiver_targets,
 )
 from dfs_optimizer.services.ownership import (
     NFL_CLASSIC_OWNERSHIP_MODEL_VERSION,
@@ -88,7 +90,24 @@ from dfs_optimizer.data_sources.nfl_news import (
     nfl_news_snapshot,
 )
 from dfs_optimizer.data_sources.nfl_wr_cb_matchups import load_wr_cb_matchups
-from dfs_optimizer.services.role_adjustments import apply_current_role_adjustments
+try:
+    from dfs_optimizer.services.role_adjustments import (
+        ROLE_ADJUSTMENT_MODEL_VERSION_V3 as ROLE_ADJUSTMENT_MODEL_VERSION,
+        apply_current_role_adjustments,
+    )
+except ImportError:
+    # Streamlit can retain the previous service module across a source edit.
+    # The versioned import forces the live process onto the updated logic.
+    from importlib import reload
+    from dfs_optimizer.services import role_adjustments as _role_adjustments
+
+    _role_adjustments = reload(_role_adjustments)
+    ROLE_ADJUSTMENT_MODEL_VERSION = (
+        _role_adjustments.ROLE_ADJUSTMENT_MODEL_VERSION_V3
+    )
+    apply_current_role_adjustments = (
+        _role_adjustments.apply_current_role_adjustments
+    )
 from dfs_optimizer.services.player_context import (
     PlayerContext,
     apply_final_status_overrides,
@@ -103,11 +122,25 @@ from dfs_optimizer.services.player_context import (
     verified_player_context_ids,
 )
 try:
+    from dfs_optimizer.services.player_context import refresh_final_nfl_status_context
+except ImportError:
+    # Streamlit may retain an imported service module across a source update.
+    # Reload once so adding the live final-status helper does not require a
+    # broken intermediate page load.
+    from importlib import reload
+    from dfs_optimizer.services import player_context as _player_context
+
+    _player_context = reload(_player_context)
+    refresh_final_nfl_status_context = (
+        _player_context.refresh_final_nfl_status_context
+    )
+try:
     from dfs_optimizer.services.risk import (
         recommended_cfb_maximum_fragile_players,
         recommended_cfb_minimum_projection_ratio,
         suggest_default_excluded_player_ids,
         suggest_max_once_player_ids,
+        suggest_nfl_classic_downside_player_ids,
         suggest_player_exposure_limits,
         suggest_secondary_role_player_ids,
         trusted_showdown_core_ids,
@@ -124,6 +157,9 @@ except ImportError:
     recommended_cfb_minimum_projection_ratio = _risk.recommended_cfb_minimum_projection_ratio
     suggest_default_excluded_player_ids = _risk.suggest_default_excluded_player_ids
     suggest_max_once_player_ids = _risk.suggest_max_once_player_ids
+    suggest_nfl_classic_downside_player_ids = (
+        _risk.suggest_nfl_classic_downside_player_ids
+    )
     suggest_player_exposure_limits = _risk.suggest_player_exposure_limits
     suggest_secondary_role_player_ids = _risk.suggest_secondary_role_player_ids
     trusted_showdown_core_ids = _risk.trusted_showdown_core_ids
@@ -144,6 +180,7 @@ from dfs_optimizer.services.weekly_context import (
     coach_signal_csv_template,
     import_coach_signals,
     infer_high_confidence_news_signals,
+    infer_roster_competition_signals,
     load_practice_trajectories,
     supports_showdown_special_teams_scenario,
     weekly_context_snapshot,
@@ -200,10 +237,16 @@ projections = st.session_state.get("projections", ())
 if slate is not None:
     apply_platform_theme(slate.platform)
 page_kicker(2, "Build")
-hero("Make the final calls.", "Review the players who need attention, adjust the recommended strategy if needed, and generate your portfolio.")
+hero(
+    "Make the final calls.",
+    "Review the few decisions that need you, then generate your portfolio.",
+    compact=True,
+)
 if slate is None or not projections:
     st.warning("Build projections on the Slate & projections screen first.", icon=":material/arrow_back:")
     st.stop()
+
+build_loading_slot = st.empty()
 
 
 def context_age_minutes() -> float | None:
@@ -289,6 +332,13 @@ if slate.sport == Sport.NFL:
         or context_attempt_age > 30
     )
     if context_needs_refresh:
+        loading_state(
+            build_loading_slot,
+            "Refreshing slate intelligence",
+            "Checking injuries, depth charts, and active roles.",
+            step=1,
+            total_steps=4,
+        )
         st.session_state["automatic_context_key"] = automatic_key
         st.session_state["player_context_last_attempted_at"] = datetime.now(timezone.utc)
         st.session_state["player_context_attempted"] = True
@@ -341,6 +391,13 @@ if slate.sport == Sport.NFL:
         or news_attempt_age is None
         or news_attempt_age > 15
     ):
+        loading_state(
+            build_loading_slot,
+            "Reading current team news",
+            "Applying confirmed role changes and roster competition.",
+            step=2,
+            total_steps=4,
+        )
         st.session_state["automatic_news_key"] = automatic_key
         st.session_state["nfl_news_last_attempted_at"] = datetime.now(timezone.utc)
         try:
@@ -348,6 +405,14 @@ if slate.sport == Sport.NFL:
             st.session_state["nfl_news_candidates"] = news_candidates
             automatic_news_signals = infer_high_confidence_news_signals(
                 news_candidates
+            )
+            automatic_news_signals = (
+                *automatic_news_signals,
+                *infer_roster_competition_signals(
+                    slate,
+                    news_candidates,
+                    tuple(st.session_state.get("player_context", ())),
+                ),
             )
             st.session_state["automatic_news_role_signals"] = (
                 automatic_news_signals
@@ -389,6 +454,13 @@ if slate.sport == Sport.NFL:
             or prop_attempt_age is None
             or prop_attempt_age > 30
         ):
+            loading_state(
+                build_loading_slot,
+                "Matching betting context",
+                "Cross-checking player markets for this Showdown slate.",
+                step=3,
+                total_steps=4,
+            )
             st.session_state["automatic_props_key"] = automatic_key
             st.session_state["nfl_props_last_attempted_at"] = datetime.now(timezone.utc)
             try:
@@ -441,6 +513,13 @@ defensive_profiles = ()
 defensive_matchup_adjustments = ()
 wr_cb_matchups = ()
 if slate.sport == Sport.NFL and health.get("season") and health.get("target_week"):
+    loading_state(
+        build_loading_slot,
+        "Finalizing matchup context",
+        "Evaluating opportunity, ownership, weather, and receiver matchups.",
+        step=4,
+        total_steps=4,
+    )
     defensive_profiles = build_cornerback_profiles(
         slate,
         "data/cache",
@@ -451,7 +530,7 @@ if slate.sport == Sport.NFL and health.get("season") and health.get("target_week
         wr_cb_matchups = load_wr_cb_matchups(
             int(health["season"]), "data/cache", max_age_hours=6, timeout=3
         )
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (ImportError, OSError, ValueError, json.JSONDecodeError):
         wr_cb_matchups = ()
     projections, defensive_matchup_adjustments = apply_receiver_matchup_context(
         slate, tuple(projections), defensive_profiles, player_context, wr_cb_matchups
@@ -479,6 +558,7 @@ st.session_state["weekly_projection_adjustments"] = weekly_adjustments
 st.session_state["defensive_matchup_profiles"] = defensive_profiles
 st.session_state["defensive_matchup_adjustments"] = defensive_matchup_adjustments
 st.session_state["wr_cb_matchups"] = wr_cb_matchups
+build_loading_slot.empty()
 projection_by_id = {item.platform_id: item for item in projections}
 role_adjustment_by_id = {item.platform_id: item for item in role_adjustments}
 opportunity_by_id = {item.platform_id: item for item in opportunity_assessments}
@@ -587,6 +667,12 @@ attention_ids = (
     | prelock.backup_quarterback_ids
     | prelock.subordinate_skill_player_ids
 )
+actionable_attention_ids = (
+    (attention_ids & players.keys())
+    - prelock.unavailable_player_ids
+    - suggested_excluded
+    - started_game_player_ids(slate)
+)
 automatic_change_rows = []
 for item in role_adjustments:
     if abs(item.factor - 1) >= .001:
@@ -667,9 +753,11 @@ shadow_matchups = tuple(
 
 summary_strip(
     (
-        "Ready to build"
-        if not attention_ids and not prelock.started_games
-        else f"Review {len(attention_ids)} player{'s' if len(attention_ids) != 1 else ''}"
+        "Slate has started"
+        if prelock.started_games and len(prelock.started_games) == prelock.total_games
+        else "Ready to build"
+        if not actionable_attention_ids
+        else f"Review {len(actionable_attention_ids)} player{'s' if len(actionable_attention_ids) != 1 else ''}"
     ),
     (
         f"{len(automatic_change_rows)} automatic projection changes · "
@@ -679,7 +767,18 @@ summary_strip(
     ),
 )
 
-with st.container(border=True):
+if prelock.started_games:
+    st.warning(
+        f"{len(prelock.started_games)} game(s) have started. Players from "
+        "those games are excluded from new lineups.",
+        icon=":material/lock_clock:",
+    )
+
+with st.expander(
+    f"Model inputs applied · {ready_sources} feeds · "
+    f"{len(automatic_change_rows)} changes",
+    icon=":material/neurology:",
+):
     section_intro(
         "Slate intelligence",
         "The app has already applied the usable signals. Review the exceptions; you do not need to translate the raw data yourself.",
@@ -689,8 +788,8 @@ with st.container(border=True):
         f":green-badge[{ready_sources} feeds ready] "
         f":blue-badge[{len(automatic_change_rows)} model changes] "
         + (
-            f":orange-badge[{len(attention_ids)} need review]"
-            if attention_ids else ":green-badge[No required player decisions]"
+            f":orange-badge[{len(actionable_attention_ids)} need review]"
+            if actionable_attention_ids else ":green-badge[No required player decisions]"
         )
     )
     st.caption(
@@ -751,11 +850,6 @@ with st.container(border=True):
                 },
             )
 
-action_guide(
-    1,
-    "Review only the exceptions",
-    "Unavailable players are handled automatically. Check the flagged names below, then build.",
-)
 show_optional_tools = st.toggle(
     "Review data sources or make a manual override",
     value=False,
@@ -767,7 +861,11 @@ show_optional_tools = st.toggle(
 )
 age_minutes = context_age_minutes()
 if slate.sport == Sport.NFL:
-  with st.container(border=True):
+  with st.expander(
+      f"Pre-lock details · {len(prelock.unavailable_player_ids)} excluded · "
+      f"{len(actionable_attention_ids)} need review",
+      icon=":material/health_and_safety:",
+  ):
     section_intro(
         "Pre-lock check",
         "Current availability and role signals are checked again before optimization.",
@@ -826,7 +924,7 @@ if slate.sport == Sport.NFL:
         )
         st.markdown(
             f":orange-badge[{len(prelock.subordinate_skill_player_ids)} role risks] "
-            f"{names} · capped at one lineup by default when projected below 12 points"
+            f"{names}"
         )
     if prelock.unmatched_player_ids:
         unmatched_names = sorted(
@@ -851,12 +949,6 @@ if slate.sport == Sport.NFL:
         st.caption(
             f"Start times were available for {prelock.timed_games} of {prelock.total_games} games. "
             "Confirm contest lock time on the platform."
-        )
-    if prelock.started_games:
-        st.error(
-            f"{len(prelock.started_games)} game(s) have started. Players from "
-            "those games will be excluded from fresh lineup generation.",
-            icon=":material/lock_clock:",
         )
     if weekly_context:
         st.caption(
@@ -1012,18 +1104,30 @@ if slate.sport == Sport.NFL:
                     "review-only.",
                     icon=":material/auto_awesome:",
                 )
+    prop_error = st.session_state.get("nfl_props_error")
     live_errors = tuple(filter(None, (
         st.session_state.get("player_context_error"),
         st.session_state.get("nfl_news_error"),
-        st.session_state.get("nfl_props_error"),
+        prop_error,
     )))
     if live_errors:
-        st.warning(
-            "Some live context could not be loaded automatically. Saved data remains "
-            "available; retry before lock if the issue persists.",
-            icon=":material/cloud_off:",
+        quota_exhausted = bool(
+            prop_error and "OUT_OF_USAGE_CREDITS" in prop_error
         )
-        if st.button(
+        if quota_exhausted:
+            st.warning(
+                "The Odds API usage quota is exhausted. Player props cannot load "
+                "until the provider resets the account credits. Injury, depth, "
+                "weather, news, and historical-role safeguards remain active.",
+                icon=":material/account_balance_wallet:",
+            )
+        else:
+            st.warning(
+                "Some live context could not be loaded automatically. Saved data "
+                "remains available; retry before lock if the issue persists.",
+                icon=":material/cloud_off:",
+            )
+        if not quota_exhausted and st.button(
             "Retry live data",
             icon=":material/refresh:",
             width="stretch",
@@ -1308,6 +1412,21 @@ else:
                 f"Ownership leverage uses a slate-relative estimate for "
                 f"{ownership_count} players—not reported contest ownership."
             )
+        usage_adjustments = tuple(
+            st.session_state.get("cfb_usage_adjustments", ())
+        )
+        if st.session_state.get("cfb_usage_snapshot"):
+            downgraded = sum(item.factor < 1 for item in usage_adjustments)
+            upgraded = sum(item.factor > 1 for item in usage_adjustments)
+            st.caption(
+                "CFBD season role cross-check applied automatically · "
+                f"{upgraded} workload boosts · {downgraded} low-usage reductions."
+            )
+        elif st.session_state.get("cfb_usage_warning"):
+            st.warning(
+                st.session_state["cfb_usage_warning"],
+                icon=":material/cloud_off:",
+            )
         if cfb_game_environments:
             st.caption(
                 f"Betting context matched {len(cfb_game_environments)} teams from "
@@ -1357,6 +1476,20 @@ with st.container(border=True):
         key=f"build-lineup-count-{slate.contest_format.value}",
         help="The number of separate contest entries you want the optimizer to create.",
     ))
+
+minimum_classic_quarterbacks = 2 if slate.sport == Sport.CFB else 0
+if (
+    slate.sport == Sport.CFB
+    and slate.platform == Platform.FANDUEL
+    and slate.contest_format == ContestFormat.CLASSIC
+):
+    require_two_quarterbacks = st.toggle(
+        "Require two quarterbacks",
+        value=True,
+        key="build-fanduel-cfb-two-quarterbacks",
+        help="Turn off to let an eligible running back or receiver fill Super FLEX.",
+    )
+    minimum_classic_quarterbacks = 2 if require_two_quarterbacks else 1
 
 minimum_unique = default_unique
 maximum_player_exposure = .67
@@ -1600,17 +1733,7 @@ if customize_strategy:
                     st.error(f"Could not apply ownership projections: {exc}")
 
 portfolio_label = "3-max tournament" if lineup_count == 3 else f"{lineup_count}-lineup portfolio"
-summary_strip(
-    f"{slate.sport.value.upper()} · {slate.platform.value.title()} "
-    f"{slate.contest_format.value.replace('_', ' ').title()}",
-    f"{len(projections)} projected players · {portfolio_label}",
-)
-
-st.subheader("Player decisions")
-st.caption(
-    "Start with Flagged. Unavailable players are already excluded; open All only "
-    "when you want to inspect the full slate."
-)
+st.subheader("Player review")
 status_view = st.segmented_control(
     "Status filter",
     ("All", "Available", "Flagged", "Unavailable"),
@@ -1642,14 +1765,10 @@ def include_in_status_view(player) -> bool:
         (opportunity := opportunity_by_id.get(player.platform_id)) is not None
         and opportunity.tier in {"Watch", "Fragile"}
     )
-    role_reported = bool(
-        player.platform_id in context_by_id
-        and context_by_id[player.platform_id].expected_role
-    )
     if status_view == "Available":
         return not status and not context_flagged and not opportunity_flagged
     if status_view == "Flagged":
-        return bool(status) or context_flagged or opportunity_flagged or role_reported
+        return player.platform_id in actionable_attention_ids
     if status_view == "Unavailable":
         return (
             status in unavailable_statuses
@@ -1731,93 +1850,112 @@ for player in players.values():
     pool_rows.append(row)
 
 with st.container(horizontal=True, vertical_alignment="center"):
-    st.caption(f"{len(pool_rows)} players · switch the status filter to explore the slate")
+    st.caption(f"{len(pool_rows)} players")
     show_advanced_player_metrics = st.toggle(
         "Advanced metrics",
         value=False,
         key=f"advanced-player-metrics-{hash(slate)}",
         help="Show model confidence, ownership, opportunity, betting, and role diagnostics.",
     )
-st.dataframe(
-    pd.DataFrame(pool_rows),
-    column_config={
-        "Salary": st.column_config.NumberColumn(format="$%d"),
-        "Projection": st.column_config.NumberColumn(format="%.1f"),
-        "P90": st.column_config.NumberColumn(format="%.1f"),
-        "Bust %": st.column_config.NumberColumn(format="%.0f%%"),
-        "Risk cap %": st.column_config.NumberColumn(
-            format="%.0f%%",
-            help="Automatic portfolio cap from modeled bust risk, floor, current role, and availability.",
+if not pool_rows:
+    st.caption("No players in this view.")
+else:
+    if show_advanced_player_metrics and slate.sport == Sport.NFL and slate.contest_format == ContestFormat.CLASSIC:
+        health = st.session_state.get("historical_data_health", {})
+        snapshot = st.session_state.get("projection_input_snapshot")
+        if snapshot and health.get("season") and health.get("target_week"):
+            targets = st.cache_data(
+                recent_nfl_receiver_targets, max_entries=8, show_spinner=False,
+            )(snapshot, int(health["season"]), int(health["target_week"]))
+            if targets:
+                for row in pool_rows:
+                    counts = targets.get((normalized_display_name(row["Player"]), row["Team"]))
+                    row["Recent targets / game"] = sum(counts) / len(counts) if counts else None
+    st.dataframe(
+        pd.DataFrame(pool_rows),
+        column_config={
+            "Salary": st.column_config.NumberColumn(format="$%d"),
+            "Projection": st.column_config.NumberColumn(format="%.1f"),
+            "P90": st.column_config.NumberColumn(format="%.1f"),
+            "Recent targets / game": st.column_config.NumberColumn(
+                format="%.1f",
+                help="Recorded targets per game for WRs and TEs with workload evidence "
+                "in at least two of their team’s last three games. Review alongside the "
+                "player’s current role and modeled floor.",
+            ),
+            "Bust %": st.column_config.NumberColumn(format="%.0f%%"),
+            "Risk cap %": st.column_config.NumberColumn(
+                format="%.0f%%",
+                help="Automatic portfolio cap from modeled bust risk, floor, current role, and availability.",
+            ),
+            "Confidence %": st.column_config.NumberColumn(
+                format="%.0f%%",
+                help="Evidence score from sample size, opportunity stability, outcome range, bust risk, data age, and current role context.",
+            ),
+            "Confidence": st.column_config.TextColumn(
+                help="High is 75+, Medium is 55–74, Low is below 55, and Unrated lacks enough metadata.",
+            ),
+            "Confidence why": st.column_config.TextColumn(
+                help="The evidence that raised or lowered this player's confidence score.",
+            ),
+            "Opportunity %": st.column_config.NumberColumn(
+                format="%.0f%%",
+                help="Current-role evidence from recent usage and snap trends, depth order, availability, floor, and bust risk.",
+            ),
+            "Opportunity": st.column_config.TextColumn(
+                help="Strong, Usable, Watch, or Fragile. Fragile roles receive wider downside and stricter portfolio controls.",
+            ),
+            "Opportunity why": st.column_config.TextColumn(
+                help="The evidence behind the current opportunity grade.",
+            ),
+            "Prop markets": st.column_config.NumberColumn(
+                format="%d",
+                help="Number of current consensus player-prop markets matched for this player.",
+            ),
+            "Est. own %": st.column_config.NumberColumn(
+                format="%.1f%%",
+                help="Estimated from this slate's salary, projection, value, ceiling, and position rank. It is not reported contest ownership.",
+            ),
+            "Game total": st.column_config.NumberColumn(format="%.1f"),
+            "Implied team": st.column_config.NumberColumn(format="%.1f"),
+            "Line adj. %": st.column_config.NumberColumn(
+                format="%.1f%%",
+                help="Projection adjustment from the team's implied score, capped at plus or minus 6%.",
+            ),
+            "Role adj.": st.column_config.NumberColumn(
+                format="%.0f%%",
+                help="Bounded multiplier from the current depth chart and any confirmed late role report.",
+            ),
+            "News role": st.column_config.TextColumn(
+                help="Structured pre-lock workload report. This takes priority over nominal depth order.",
+            ),
+            "News evidence": st.column_config.TextColumn(
+                help="The note recorded when the workload report was applied.",
+            ),
+            "Why": st.column_config.TextColumn(
+                help="The specific current-role reason for any projection reduction."
+            ),
+            "Model signal": st.column_config.TextColumn(
+                help="Automatic projection or ceiling changes already applied from role, weather, betting markets, or the secondary matchup.",
+            ),
+            "WR/CB": st.column_config.TextColumn(
+                help="The pregame receiver/cornerback assignment. A shadow label is projected, not confirmed.",
+            ),
+            "Alignment": st.column_config.TextColumn(
+                help="Primary depth-chart alignment such as X, Z, slot, left, or right.",
+            ),
+        },
+        column_order=(
+            None
+            if show_advanced_player_metrics
+            else (
+                "Player", "Pos", "Team", "Projection", "Status", "Opportunity",
+            )
         ),
-        "Confidence %": st.column_config.NumberColumn(
-            format="%.0f%%",
-            help="Evidence score from sample size, opportunity stability, outcome range, bust risk, data age, and current role context.",
-        ),
-        "Confidence": st.column_config.TextColumn(
-            help="High is 75+, Medium is 55–74, Low is below 55, and Unrated lacks enough metadata.",
-        ),
-        "Confidence why": st.column_config.TextColumn(
-            help="The evidence that raised or lowered this player's confidence score.",
-        ),
-        "Opportunity %": st.column_config.NumberColumn(
-            format="%.0f%%",
-            help="Current-role evidence from recent usage and snap trends, depth order, availability, floor, and bust risk.",
-        ),
-        "Opportunity": st.column_config.TextColumn(
-            help="Strong, Usable, Watch, or Fragile. Fragile roles receive wider downside and stricter portfolio controls.",
-        ),
-        "Opportunity why": st.column_config.TextColumn(
-            help="The evidence behind the current opportunity grade.",
-        ),
-        "Prop markets": st.column_config.NumberColumn(
-            format="%d",
-            help="Number of current consensus player-prop markets matched for this player.",
-        ),
-        "Est. own %": st.column_config.NumberColumn(
-            format="%.1f%%",
-            help="Estimated from this slate's salary, projection, value, ceiling, and position rank. It is not reported contest ownership.",
-        ),
-        "Game total": st.column_config.NumberColumn(format="%.1f"),
-        "Implied team": st.column_config.NumberColumn(format="%.1f"),
-        "Line adj. %": st.column_config.NumberColumn(
-            format="%.1f%%",
-            help="Projection adjustment from the team's implied score, capped at plus or minus 6%.",
-        ),
-        "Role adj.": st.column_config.NumberColumn(
-            format="%.0f%%",
-            help="Bounded multiplier from the current depth chart and any confirmed late role report.",
-        ),
-        "News role": st.column_config.TextColumn(
-            help="Structured pre-lock workload report. This takes priority over nominal depth order.",
-        ),
-        "News evidence": st.column_config.TextColumn(
-            help="The note recorded when the workload report was applied.",
-        ),
-        "Why": st.column_config.TextColumn(
-            help="The specific current-role reason for any projection reduction."
-        ),
-        "Model signal": st.column_config.TextColumn(
-            help="Automatic projection or ceiling changes already applied from role, weather, betting markets, or the secondary matchup.",
-        ),
-        "WR/CB": st.column_config.TextColumn(
-            help="The pregame receiver/cornerback assignment. A shadow label is projected, not confirmed.",
-        ),
-        "Alignment": st.column_config.TextColumn(
-            help="Primary depth-chart alignment such as X, Z, slot, left, or right.",
-        ),
-    },
-    column_order=(
-        None
-        if show_advanced_player_metrics
-        else (
-            "Player", "Pos", "Team", "Salary", "Projection", "P90",
-            "Model signal", "WR/CB", "Status", "Opportunity",
-        )
-    ),
-    width="stretch",
-    hide_index=True,
-    height=min(420, 36 + max(1, len(pool_rows)) * 35),
-)
+        width="stretch",
+        hide_index=True,
+        height=min(210, 36 + len(pool_rows) * 35),
+    )
 
 exclusion_key = f"build-exclusions-{hash(slate)}"
 adjust_exclusions = st.toggle(
@@ -1842,10 +1980,6 @@ if adjust_exclusions:
     )
 else:
     excluded = tuple(pid for pid in suggested_excluded if pid not in locked)
-    if excluded:
-        st.caption(
-            f"{len(excluded)} unavailable or unsafe-role player(s) will be excluded automatically."
-        )
 locked_ids, excluded_ids = frozenset(locked), frozenset(excluded)
 required_once_ids = frozenset(required_once) - locked_ids - excluded_ids
 limited_ids = frozenset(max_once) - locked_ids - excluded_ids
@@ -1962,31 +2096,46 @@ if required_once_ids:
     strategy_parts.append(f"{len(required_once_ids)} represented at least once")
 if ownership_coverage >= .75:
     strategy_parts.append("ownership leverage")
-summary_strip("Strategy ready", " · ".join(strategy_parts))
-if ownership_source == "slate-relative estimate":
+if customize_strategy:
+    st.caption(" · ".join(strategy_parts))
+if customize_strategy and ownership_source == "slate-relative estimate":
     st.caption(
         "Ownership leverage uses the free in-house slate model—not reported contest "
         "ownership. Its archived estimates are compared with final contest ownership "
         "so we can continue calibrating it."
     )
+    if ownership_calibration is not None and ownership_calibration.applied:
+        st.caption(
+            "Historical ownership calibration applied automatically · "
+            f"{ownership_calibration.slate_records} matching slates · "
+            f"{ownership_calibration.player_samples} player observations."
+        )
 
-action_guide(
-    2,
-    "Generate your portfolio",
-    "If the flagged players look right, use the button below. You’ll move directly to review and download.",
-)
+use_workload_simulation = False
+if slate.sport == Sport.NFL and slate.contest_format == ContestFormat.SINGLE_GAME:
+    use_workload_simulation = st.toggle(
+        "Build with experimental Showdown simulation",
+        key="showdown-workload-simulation",
+        help="Builds and ranks lineups using shared offensive workloads, score-aware game paths, "
+        "and dated backfield roles when available. "
+        "Kickers, defenses, and players with no usable history keep fixed projections.",
+    )
+
 
 config_key = (
-    st.session_state.get("projection_key"), st.session_state.get("ownership_hash"),
+    st.session_state.get("projection_key"), ROLE_ADJUSTMENT_MODEL_VERSION,
+    st.session_state.get("ownership_hash"),
     st.session_state.get("external_projection_hash"),
     st.session_state.get("nfl_prop_checked_at"),
     hash(slate), tuple(sorted(locked_ids)), tuple(sorted(required_once_ids)),
     tuple(sorted(excluded_ids)), tuple(sorted(limited_ids)),
     lineup_count, minimum_unique, maximum_player_exposure, include_ceiling_lineup,
+    use_workload_simulation,
     maximum_qb_exposure if slate.contest_format == ContestFormat.CLASSIC else None,
     maximum_dst_exposure if slate.contest_format == ContestFormat.CLASSIC else None,
     require_qb_stack if slate.contest_format == ContestFormat.CLASSIC else None,
     require_bring_back if slate.contest_format == ContestFormat.CLASSIC else None,
+    minimum_classic_quarterbacks if slate.contest_format == ContestFormat.CLASSIC else None,
     maximum_multiplier_exposure if slate.contest_format == ContestFormat.SINGLE_GAME else None,
     tuple(sorted((item.platform_id, item.factor) for item in role_adjustments)),
     tuple(sorted(cfb_acknowledged_ids)) if slate.sport == Sport.CFB else None,
@@ -2009,9 +2158,27 @@ if generate_clicked:
                 "Confirm the final CFB availability and starting-quarterback check before generating."
             )
         generation_warning = None
+        workload_comparison = None
+        workload_simulation = None
+        ceiling_lineup_number = lineup_count if include_ceiling_lineup else None
+        cfb_replaced_unverified_names = ()
         quality_scenario_analysis = ()
         classic_candidate_diagnostics = {}
+        showdown_candidate_diagnostics = []
+        showdown_attempts = []
         live_context = player_context
+        if slate.sport == Sport.NFL:
+            # Final inactives are published close to kickoff and can change
+            # inside the normal 15-minute context window. Check this small
+            # authoritative feed on every generation so a recently activated
+            # questionable player is not left stale.
+            try:
+                live_context = refresh_final_nfl_status_context(
+                    slate, tuple(live_context)
+                )
+                st.session_state["player_context"] = live_context
+            except (OSError, ValueError):
+                pass
         live_age = context_age_minutes()
         if slate.sport == Sport.NFL and (live_age is None or live_age > 15):
             with st.spinner("Running the final player-news check…"):
@@ -2083,16 +2250,21 @@ if generate_clicked:
         projections, role_adjustments = apply_current_role_adjustments(
             slate, base_projections, tuple(live_context)
         )
+        role_adjusted_projections = projections
         projections, opportunity_assessments = apply_opportunity_risk(
             slate, projections, tuple(live_context)
         )
         if slate.sport == Sport.CFB and not st.session_state.get("ownership_hash"):
             projections = estimate_cfb_ownership(slate, projections)
+        else:
+            projections = estimate_nfl_ownership(slate, projections)
+        if (
+            slate.sport in {Sport.NFL, Sport.CFB}
+            and not st.session_state.get("ownership_hash")
+        ):
             projections, ownership_calibration = calibrate_estimated_ownership(
                 slate, projections, list_calibration_records()
             )
-        else:
-            projections = estimate_nfl_ownership(slate, projections)
         projections = apply_projection_confidence(
             slate, projections, tuple(live_context),
             context_age_minutes=context_age_minutes(),
@@ -2104,6 +2276,7 @@ if generate_clicked:
             live_weekly_context,
             practice_trajectories,
         )
+        weather_adjusted_projections = projections
         if slate.sport == Sport.CFB:
             weekly_adjustments = tuple(
                 st.session_state.get("cfb_weekly_adjustments", ())
@@ -2128,7 +2301,7 @@ if generate_clicked:
                         int(health["season"]), "data/cache", max_age_hours=6,
                         timeout=3,
                     )
-                except (OSError, ValueError, json.JSONDecodeError):
+                except (ImportError, OSError, ValueError, json.JSONDecodeError):
                     wr_cb_matchups = ()
             projections, defensive_matchup_adjustments = apply_receiver_matchup_context(
                 slate, tuple(projections), defensive_profiles,
@@ -2192,17 +2365,33 @@ if generate_clicked:
         ) & players.keys()
         live_limited = live_risk_ids
         cfb_fragile_ids = (
-            live_risk_ids
+            live_risk_ids | frozenset(
+                item.platform_id
+                for item in opportunity_assessments
+                if item.tier == "Fragile"
+                and players.get(item.platform_id) is not None
+                and players[item.platform_id].primary_position == Position.QB
+            )
             if slate.sport == Sport.CFB
             and slate.contest_format == ContestFormat.CLASSIC
             else frozenset()
         )
+        nfl_classic_downside_ids = suggest_nfl_classic_downside_player_ids(
+            slate, tuple(projections), opportunity_assessments
+        ) & players.keys()
         live_exposure_limits = suggest_player_exposure_limits(
             slate, tuple(projections), live_context, opportunity_assessments
         )
         secondary_role_ids = suggest_secondary_role_player_ids(
             slate, live_context
         ) - locked_ids - effective_excluded_ids
+        supported_same_team_running_back_ids = frozenset(
+            item.platform_id
+            for item in opportunity_assessments
+            if item.tier in {"Strong", "Usable"}
+            and players.get(item.platform_id) is not None
+            and players[item.platform_id].primary_position == Position.RB
+        )
         if (
             slate.sport == Sport.CFB
             and slate.contest_format == ContestFormat.CLASSIC
@@ -2257,11 +2446,18 @@ if generate_clicked:
                     limited_player_ids=effective_limited_ids,
                     player_exposure_limits=effective_exposure_limits,
                     fragile_player_ids=(
-                        cfb_fragile_ids if slate.sport == Sport.CFB else live_limited
+                        cfb_fragile_ids
+                        if slate.sport == Sport.CFB
+                        else nfl_classic_downside_ids
                     ),
                     maximum_fragile_players=(
                         recommended_cfb_maximum_fragile_players(slate.platform)
                         if slate.sport == Sport.CFB else 2
+                    ),
+                    minimum_fragile_player_ceiling=(
+                        8 if slate.sport == Sport.CFB
+                        and slate.platform == Platform.FANDUEL
+                        else 6 if slate.sport == Sport.CFB else 0
                     ),
                     secondary_role_player_ids=secondary_role_ids,
                     maximum_secondary_role_players=(
@@ -2269,6 +2465,10 @@ if generate_clicked:
                     ),
                     secondary_role_upside_exception_ratio=.95,
                     qb_stack_size=1 if require_qb_stack else 0,
+                    stack_each_quarterback=not (
+                        slate.sport == Sport.CFB
+                        and slate.platform == Platform.FANDUEL
+                    ),
                     require_opponent_bring_back=require_qb_stack and require_bring_back,
                     ceiling_weight=.3, minimum_stack_projection=7 if require_qb_stack else 0,
                     minimum_bring_back_projection=7 if require_qb_stack and require_bring_back else 0,
@@ -2279,6 +2479,13 @@ if generate_clicked:
                         1 if slate.sport == Sport.NFL and require_qb_stack else 0
                     ),
                     ownership_penalty=effective_ownership_penalty,
+                    low_owned_threshold=5,
+                    maximum_low_owned_players=(
+                        2
+                        if slate.sport == Sport.NFL
+                        and ownership_coverage >= .75
+                        else None
+                    ),
                     second_tight_end_minimum_projection=(
                         9 if slate.sport == Sport.NFL else 0
                     ),
@@ -2292,10 +2499,14 @@ if generate_clicked:
                         slate.sport == Sport.NFL
                     ),
                     avoid_opposing_running_backs=(slate.sport == Sport.NFL),
-                    minimum_quarterbacks=(
-                        2 if slate.sport == Sport.CFB
-                        and slate.platform == Platform.DRAFTKINGS else 0
+                    avoid_unsupported_same_team_running_backs=(
+                        slate.sport == Sport.CFB
                     ),
+                    supported_same_team_running_back_ids=(
+                        supported_same_team_running_back_ids
+                        if slate.sport == Sport.CFB else frozenset()
+                    ),
+                    minimum_quarterbacks=minimum_classic_quarterbacks,
                 )
                 use_tuned_3max = (
                     slate.sport != Sport.CFB
@@ -2304,34 +2515,102 @@ if generate_clicked:
                     and maximum_dst_exposure == .34 and include_ceiling_lineup
                     and require_qb_stack
                 )
-                lineups = (
-                    generate_classic_3max_portfolio(
-                        slate, matches, settings,
-                        minimum_fallback_projection_ratio=.80,
-                        candidate_diagnostics=classic_candidate_diagnostics,
+                def generate_classic(active_settings):
+                    classic_candidate_diagnostics.clear()
+                    return (
+                        generate_classic_3max_portfolio(
+                            slate, matches, active_settings,
+                            minimum_fallback_projection_ratio=.80,
+                            candidate_diagnostics=classic_candidate_diagnostics,
+                        )
+                        if use_tuned_3max else
+                        generate_classic_lineups(
+                            slate, matches, lineup_count,
+                            minimum_unique_players=minimum_unique,
+                            settings=active_settings,
+                            maximum_player_exposure=effective_player_exposure,
+                            maximum_qb_exposure=maximum_qb_exposure,
+                            maximum_dst_exposure=maximum_dst_exposure,
+                            lineup_ceiling_weights=(
+                                (
+                                    (.15, .45, .85)
+                                    if slate.sport == Sport.CFB and lineup_count == 3
+                                    else (*([.3] * (lineup_count - 1)), .7)
+                                )
+                                if include_ceiling_lineup else None
+                            ),
+                            minimum_projection_ratio=(
+                                recommended_cfb_minimum_projection_ratio(
+                                    slate.platform, lineup_count
+                                ) if slate.sport == Sport.CFB else 0
+                            ),
+                        )
                     )
-                    if use_tuned_3max else
-                    generate_classic_lineups(
-                        slate, matches, lineup_count, minimum_unique_players=minimum_unique,
-                        settings=settings, maximum_player_exposure=effective_player_exposure,
-                        maximum_qb_exposure=maximum_qb_exposure,
-                        maximum_dst_exposure=maximum_dst_exposure,
-                        lineup_ceiling_weights=(
-                            (
-                                (.15, .45, .85)
-                                if slate.sport == Sport.CFB and lineup_count == 3
-                                else (*([.3] * (lineup_count - 1)), .7)
+
+                try:
+                    lineups = generate_classic(settings)
+                except LineupOptimizationError as exc:
+                    if not getattr(exc, "fragile_filters_blocked_roster", False):
+                        raise
+                    status.write("Checking limited changes to the fragile-player rules")
+                    for fragile_cap, fragile_ceiling in ((3, 8), (2, 6), (3, 6), (2, 0), (3, 0)):
+                        fallback_settings = replace(
+                            settings,
+                            maximum_fragile_players=fragile_cap,
+                            minimum_fragile_player_ceiling=fragile_ceiling,
+                        )
+                        try:
+                            lineups = generate_classic(fallback_settings)
+                        except LineupOptimizationError:
+                            continue
+                        if lineups:
+                            settings = fallback_settings
+                            ceiling_description = (
+                                f"a {fragile_ceiling}-point minimum ceiling"
+                                if fragile_ceiling else "no individual minimum ceiling"
                             )
-                            if include_ceiling_lineup else None
-                        ),
-                        minimum_projection_ratio=(
-                            recommended_cfb_minimum_projection_ratio(
-                                slate.platform, lineup_count
-                            ) if slate.sport == Sport.CFB
-                            else 0
-                        ),
+                            generation_warning = add_generation_warning(
+                                generation_warning,
+                                "FanDuel’s default fragile-player filters blocked the build. "
+                                f"This portfolio allows up to {fragile_cap} fragile players per "
+                                f"lineup with {ceiling_description}. Review those players before entry.",
+                            )
+                            break
+                    else:
+                        raise RuntimeError(
+                            "The fragile-player filters blocked the build. "
+                            "None of the limited fallback settings produced a lineup."
+                        ) from exc
+                if slate.sport == Sport.CFB and lineups:
+                    verified_ids = (
+                        verified_player_context_ids(tuple(live_context))
+                        | historically_verified_cfb_player_ids(tuple(projections))
+                        | cfb_acknowledged_ids
                     )
-                )
+                    uncertain_ids = matches.by_player_id.keys() - verified_ids
+                    selected_uncertain_ids = {
+                        entry.player.platform_id
+                        for lineup in lineups
+                        for entry in lineup.entries
+                        if entry.player.platform_id in uncertain_ids
+                    }
+                    if selected_uncertain_ids and not selected_uncertain_ids & locked_ids:
+                        status.write("Rebuilding with verified players")
+                        verified_settings = replace(
+                            settings,
+                            excluded_player_ids=effective_excluded_ids | uncertain_ids,
+                        )
+                        try:
+                            verified_lineups = generate_classic(verified_settings)
+                        except LineupOptimizationError:
+                            verified_lineups = ()
+                        if verified_lineups:
+                            lineups = verified_lineups
+                            settings = verified_settings
+                            effective_excluded_ids = settings.excluded_player_ids
+                            cfb_replaced_unverified_names = tuple(sorted(
+                                players[player_id].name for player_id in selected_uncertain_ids
+                            ))
                 if classic_candidate_diagnostics.get("projection_floor_relaxed"):
                     generation_warning = add_generation_warning(
                         generation_warning,
@@ -2367,6 +2646,112 @@ if generate_clicked:
                     ownership_penalty=effective_ownership_penalty,
                     locked_player_ids=locked_ids,
                     required_portfolio_player_ids=required_once_ids,
+                )
+
+                if use_workload_simulation:
+                    from dfs_optimizer.services.showdown_simulation import (
+                        simulate_live_showdown, simulated_player_objectives,
+                    )
+
+                    status.write("Simulating player workloads before building lineups")
+                    history = st.session_state.get("historical_data_health", {})
+                    if not history.get("season") or not history.get("target_week"):
+                        workload_comparison = {"error": "Build historical NFL projections to use the simulation."}
+                    else:
+                        try:
+                            workload_simulation = simulate_live_showdown(
+                                slate, tuple(replace(projection, platform_id=pid)
+                                             for pid, projection in matches.by_player_id.items()),
+                                int(history["season"]), int(history["target_week"]),
+                                effective_excluded_ids,
+                            )
+                            draws, fixed_players, _ = workload_simulation
+                            settings = replace(settings, simulated_objectives=simulated_player_objectives(
+                                draws, matches.by_player_id.keys(), fixed_players,
+                            ))
+                        except (OSError, ValueError, KeyError) as exc:
+                            workload_comparison = {"error": str(exc)}
+                            workload_simulation = None
+
+                def run_showdown_attempt(
+                    step, active_settings, *, uniqueness, player_exposure,
+                    weights=None, joint=False, core_ids=frozenset(), special_settings=None,
+                ):
+                    def archive_settings(options):
+                        return {
+                            key: sorted(value) if isinstance(value, frozenset) else value
+                            for key, value in asdict(options).items()
+                        }
+
+                    global_cap = max(1, math.floor(lineup_count * player_exposure))
+                    multiplier_cap = (
+                        1 if joint else max(1, math.floor(lineup_count * maximum_multiplier_exposure))
+                    )
+                    specific_caps = {
+                        player_id: max(1, math.floor(lineup_count * fraction))
+                        for player_id, fraction in active_settings.player_exposure_limits
+                    }
+                    eligible_ids = matches.by_player_id.keys() - active_settings.excluded_player_ids
+                    caps = {}
+                    for player_id in sorted(eligible_ids):
+                        if player_id in active_settings.limited_player_ids:
+                            cap = 1
+                        elif player_id in active_settings.locked_player_ids or player_id in core_ids:
+                            cap = lineup_count
+                        else:
+                            cap = global_cap
+                        caps[player_id] = cap if joint else min(cap, specific_caps.get(player_id, cap))
+                    joint_options = {
+                        "candidate_count": 24,
+                        "maximum_median_spread": 15.0,
+                        "minimum_p90_ratio": .80,
+                    } if joint else None
+                    attempt = {
+                        "step": step,
+                        "selector": "joint" if joint else "sequential",
+                        "requested_lineups": lineup_count,
+                        "minimum_unique_players": uniqueness,
+                        "maximum_player_exposure": player_exposure,
+                        "maximum_multiplier_exposure": maximum_multiplier_exposure,
+                        "maximum_multiplier_appearances": multiplier_cap,
+                        "maximum_player_appearances_by_id": caps,
+                        "universal_core_player_ids": sorted(core_ids),
+                        "lineup_ceiling_weights": weights,
+                        "joint_options": joint_options,
+                        "settings": archive_settings(active_settings),
+                        "special_teams_settings": (
+                            archive_settings(special_settings) if special_settings is not None else None
+                        ),
+                    }
+                    showdown_attempts.append(attempt)
+                    try:
+                        if joint:
+                            attempt["candidate_diagnostics_index"] = len(showdown_candidate_diagnostics)
+                            result = generate_single_game_3max_portfolio(
+                                slate, matches, active_settings, minimum_unique_players=uniqueness,
+                                universal_core_player_ids=core_ids,
+                                special_teams_settings=special_settings,
+                                candidate_diagnostics=showdown_candidate_diagnostics,
+                                **joint_options,
+                            )
+                        else:
+                            result = generate_single_game_lineups(
+                                slate, matches, lineup_count, minimum_unique_players=uniqueness,
+                                maximum_player_exposure=player_exposure,
+                                maximum_multiplier_exposure=maximum_multiplier_exposure,
+                                settings=active_settings, lineup_ceiling_weights=weights,
+                            )
+                    except LineupOptimizationError as exc:
+                        attempt.update(status="failed", generated_lineups=0, error=str(exc))
+                        raise
+                    attempt.update(
+                        status="complete" if len(result) == lineup_count else "partial",
+                        generated_lineups=len(result),
+                    )
+                    return result
+
+                showdown_ceiling_weights = (
+                    (*([.3] * (lineup_count - 1)), .7) if include_ceiling_lineup else None
                 )
                 use_tuned_3max = (
                     lineup_count == 3 and minimum_unique == 2
@@ -2412,12 +2797,10 @@ if generate_clicked:
                         opportunity_assessments,
                     )
                     try:
-                        lineups = generate_single_game_3max_portfolio(
-                            slate,
-                            matches,
-                            settings,
-                            universal_core_player_ids=trusted_core_ids,
-                            special_teams_settings=special_teams_settings,
+                        lineups = run_showdown_attempt(
+                            "joint_requested_uniqueness", settings,
+                            uniqueness=minimum_unique, player_exposure=maximum_player_exposure,
+                            joint=True, core_ids=trusted_core_ids, special_settings=special_teams_settings,
                         )
                     except LineupOptimizationError:
                         # FanDuel's six-slot format needs 18 appearances across
@@ -2427,13 +2810,10 @@ if generate_clicked:
                         # only those players before sacrificing uniqueness or
                         # falling back to order-dependent sequential builds.
                         try:
-                            lineups = generate_single_game_3max_portfolio(
-                                slate,
-                                matches,
-                                settings,
-                                minimum_unique_players=1,
-                                universal_core_player_ids=trusted_core_ids,
-                                special_teams_settings=special_teams_settings,
+                            lineups = run_showdown_attempt(
+                                "joint_one_player_uniqueness", settings,
+                                uniqueness=1, player_exposure=maximum_player_exposure,
+                                joint=True, core_ids=trusted_core_ids, special_settings=special_teams_settings,
                             )
                             effective_minimum_unique = 1
                             generation_warning = add_generation_warning(generation_warning, (
@@ -2442,13 +2822,10 @@ if generate_clicked:
                                 "players remain capped at two appearances."
                             ))
                         except LineupOptimizationError:
-                            lineups = generate_single_game_lineups(
-                                slate, matches, lineup_count,
-                                minimum_unique_players=minimum_unique,
-                                maximum_player_exposure=maximum_player_exposure,
-                                maximum_multiplier_exposure=maximum_multiplier_exposure,
-                                settings=settings,
-                                lineup_ceiling_weights=(.3, .3, .7),
+                            lineups = run_showdown_attempt(
+                                "sequential_after_joint_failure", settings,
+                                uniqueness=minimum_unique, player_exposure=maximum_player_exposure,
+                                weights=showdown_ceiling_weights,
                             )
                             generation_warning = add_generation_warning(generation_warning, (
                                 "The joint Showdown selector could not form a portfolio. These "
@@ -2456,30 +2833,18 @@ if generate_clicked:
                                 "Captain/MVP limits, but were generated sequentially instead."
                             ))
                 else:
-                    lineups = generate_single_game_lineups(
-                        slate, matches, lineup_count, minimum_unique_players=minimum_unique,
-                        maximum_player_exposure=maximum_player_exposure,
-                        maximum_multiplier_exposure=maximum_multiplier_exposure,
-                        settings=settings,
-                        lineup_ceiling_weights=(
-                            (*([.3] * (lineup_count - 1)), .7)
-                            if include_ceiling_lineup else None
-                        ),
+                    lineups = run_showdown_attempt(
+                        "sequential_requested_settings", settings,
+                        uniqueness=minimum_unique, player_exposure=maximum_player_exposure,
+                        weights=showdown_ceiling_weights,
                     )
                 if len(lineups) != lineup_count and effective_minimum_unique > 1:
                     effective_minimum_unique = 1
-                    lineups = generate_single_game_lineups(
-                        slate, matches, lineup_count,
-                        minimum_unique_players=effective_minimum_unique,
-                        maximum_player_exposure=maximum_player_exposure,
-                        maximum_multiplier_exposure=maximum_multiplier_exposure,
-                        settings=replace(
-                            settings, limited_player_ids=effective_limited_ids
-                        ),
-                        lineup_ceiling_weights=(
-                            (*([.3] * (lineup_count - 1)), .7)
-                            if include_ceiling_lineup else None
-                        ),
+                    lineups = run_showdown_attempt(
+                        "sequential_one_player_uniqueness",
+                        replace(settings, limited_player_ids=effective_limited_ids),
+                        uniqueness=effective_minimum_unique,
+                        player_exposure=maximum_player_exposure, weights=showdown_ceiling_weights,
                     )
                     if len(lineups) == lineup_count:
                         generation_warning = add_generation_warning(generation_warning, (
@@ -2489,16 +2854,11 @@ if generate_clicked:
                         ))
                 if len(lineups) != lineup_count and effective_limited_ids:
                     effective_limited_ids = frozenset()
-                    lineups = generate_single_game_lineups(
-                        slate, matches, lineup_count,
-                        minimum_unique_players=effective_minimum_unique,
-                        maximum_player_exposure=maximum_player_exposure,
-                        maximum_multiplier_exposure=maximum_multiplier_exposure,
-                        settings=replace(settings, limited_player_ids=frozenset()),
-                        lineup_ceiling_weights=(
-                            (*([.3] * (lineup_count - 1)), .7)
-                            if include_ceiling_lineup else None
-                        ),
+                    lineups = run_showdown_attempt(
+                        "sequential_without_max_once",
+                        replace(settings, limited_player_ids=frozenset()),
+                        uniqueness=effective_minimum_unique,
+                        player_exposure=maximum_player_exposure, weights=showdown_ceiling_weights,
                     )
                     if len(lineups) == lineup_count:
                         generation_warning = add_generation_warning(generation_warning, (
@@ -2536,20 +2896,17 @@ if generate_clicked:
                         and player_id not in effective_excluded_ids
                     ))
                     effective_player_exposure = 1.0
-                    lineups = generate_single_game_lineups(
-                        slate, matches, lineup_count,
-                        minimum_unique_players=effective_minimum_unique,
-                        maximum_player_exposure=effective_player_exposure,
-                        maximum_multiplier_exposure=maximum_multiplier_exposure,
-                        settings=replace(
+                    lineups = run_showdown_attempt(
+                        "sequential_protected_core_exposure",
+                        replace(
                             settings,
                             limited_player_ids=effective_limited_ids,
                             player_exposure_limits=protected_exposure_limits,
                         ),
-                        lineup_ceiling_weights=(
-                            (*([.3] * (lineup_count - 1)), .7)
-                            if include_ceiling_lineup else None
-                        ),
+                        uniqueness=effective_minimum_unique,
+                        player_exposure=effective_player_exposure,
+                        weights=showdown_ceiling_weights,
+                        core_ids=trusted_core_ids,
                     )
                     if len(lineups) == lineup_count:
                         generation_warning = add_generation_warning(generation_warning, (
@@ -2566,10 +2923,37 @@ if generate_clicked:
                         "the verified player pool, roster construction, and Captain/MVP limits. "
                         "Review excluded players and multiplier eligibility."
                     )
-                raise RuntimeError(
-                    f"Only {len(lineups)} of {lineup_count} requested lineups could satisfy these settings. "
-                    "Try raising exposure or lowering uniqueness."
-                )
+                if slate.sport != Sport.CFB or not lineups:
+                    raise RuntimeError(
+                        f"Only {len(lineups)} of {lineup_count} requested lineups could satisfy these settings. "
+                        "Try raising exposure or lowering uniqueness."
+                    )
+            if workload_simulation is not None:
+                from dfs_optimizer.services.showdown_simulation import rank_simulated_portfolio
+
+                status.write("Ranking the portfolio with the shared simulation")
+                draws, fixed_players, sources = workload_simulation
+                ranked, threshold, fallback = rank_simulated_portfolio(lineups, draws, fixed_players)
+                original = tuple(lineups)
+                lineups = tuple(row.lineup for row in ranked)
+                if ceiling_lineup_number is not None:
+                    ceiling_lineup_number = lineups.index(original[ceiling_lineup_number - 1]) + 1
+                workload_comparison = {
+                    "used_for_construction": True,
+                    "threshold": threshold,
+                    "fixed_projection_players": fallback,
+                    "context_sources": sources,
+                    "rows": [
+                        {
+                            "lineup": number,
+                            "original_lineup": original.index(row.lineup) + 1,
+                            "mean_points": round(row.mean_points, 2),
+                            "p90_points": round(row.p90_points, 2),
+                            "probability_reaching_threshold": row.probability_reaching_threshold,
+                        }
+                        for number, row in enumerate(ranked, 1)
+                    ],
+                }
             if slate.contest_format == ContestFormat.SINGLE_GAME and lineup_count > 1:
                 quality_scenario_analysis = simulate_lineups(
                     lineups, simulations=PORTFOLIO_SELECTION_SIMULATIONS
@@ -2687,18 +3071,26 @@ if generate_clicked:
                         shadow_lineups = ()
                 except (LineupOptimizationError, ValueError):
                     shadow_lineups = ()
-            status.update(label="Portfolio ready", state="complete", expanded=False)
+            status.update(
+                label="Partial portfolio ready" if len(lineups) < lineup_count else "Portfolio ready",
+                state="complete",
+                expanded=False,
+            )
+        projection_key = st.session_state.get("projection_key") or ()
+        model_version = projection_key[0] if projection_key else None
+        if model_version == "historical" and len(projection_key) > 1:
+            model_version = projection_key[1]
         lineup_settings = {
-            "strategy_version": "tournament-defaults-v6",
-            "projection_model_version": (
-                st.session_state.get("projection_key", (None,))[0]
-                if st.session_state.get("projection_key") else None
-            ),
+            "strategy_version": "tournament-defaults-v8",
+            "projection_model_version": model_version,
             "portfolio_mode": portfolio_label, "lineups": lineup_count,
+            "generated_lineups": len(lineups),
+            "cfb_replaced_unverified_players": cfb_replaced_unverified_names,
             "minimum_unique_players": effective_minimum_unique,
             "requested_minimum_unique_players": minimum_unique,
             "maximum_player_exposure": effective_player_exposure,
             "classic_candidate_diagnostics": classic_candidate_diagnostics or None,
+            "showdown_candidate_diagnostics": showdown_candidate_diagnostics or None,
             "nfl_prop_adjustments": tuple({
                 "player": item.player,
                 "implied_points": round(item.implied_points, 3),
@@ -2726,6 +3118,17 @@ if generate_clicked:
             "cfb_target_week": (
                 st.session_state.get("cfb_target_week")
                 if slate.sport == Sport.CFB else None
+            ),
+            "cfb_usage_adjustments": (
+                tuple({
+                    "platform_id": item.platform_id,
+                    "player": item.player,
+                    "position": item.position,
+                    "usage": round(item.usage, 4),
+                    "factor": item.factor,
+                    "reason": item.reason,
+                } for item in st.session_state.get("cfb_usage_adjustments", ()))
+                if slate.sport == Sport.CFB else ()
             ),
             "nfl_target_season": (
                 st.session_state.get("historical_data_health", {}).get("season")
@@ -2862,7 +3265,8 @@ if generate_clicked:
                 .95 if slate.sport == Sport.NFL
                 and slate.contest_format == ContestFormat.CLASSIC else None
             ),
-            "ceiling_lineup_number": lineup_count if include_ceiling_lineup else None,
+            "ceiling_lineup_number": ceiling_lineup_number,
+            "experimental_showdown_workload": workload_comparison,
             "ownership_coverage": ownership_coverage,
             "ownership_source": ownership_source,
             "external_projection_source": st.session_state.get(
@@ -2905,15 +3309,20 @@ if generate_clicked:
                 if ownership_calibration is not None else None
             ),
             "maximum_fragile_players_per_lineup": (
-                recommended_cfb_maximum_fragile_players(slate.platform)
-                if slate.sport == Sport.CFB
-                and slate.contest_format == ContestFormat.CLASSIC
-                else 2 if slate.contest_format == ContestFormat.CLASSIC
-                else 1
+                settings.maximum_fragile_players
+            ),
+            "minimum_fragile_player_ceiling": (
+                settings.minimum_fragile_player_ceiling
+                if slate.contest_format == ContestFormat.CLASSIC else 0
             ),
             "cfb_fragile_players": tuple(sorted(
                 players[player_id].name
                 for player_id in cfb_fragile_ids
+                if player_id in players
+            )),
+            "nfl_classic_downside_players": tuple(sorted(
+                players[player_id].name
+                for player_id in nfl_classic_downside_ids
                 if player_id in players
             )),
             "lineup_risk_profiles": (
@@ -2927,10 +3336,7 @@ if generate_clicked:
             lineup_settings.update({
                 "maximum_qb_exposure": maximum_qb_exposure,
                 "maximum_dst_exposure": maximum_dst_exposure,
-                "minimum_quarterbacks": (
-                    2 if slate.sport == Sport.CFB
-                    and slate.platform == Platform.DRAFTKINGS else 0
-                ),
+                "minimum_quarterbacks": minimum_classic_quarterbacks,
                 "minimum_projection_ratio": (
                     recommended_cfb_minimum_projection_ratio(
                         slate.platform, lineup_count
@@ -2938,12 +3344,26 @@ if generate_clicked:
                     else 0
                 ),
                 "require_qb_stack": require_qb_stack,
+                "stack_each_quarterback": not (
+                    slate.sport == Sport.CFB
+                    and slate.platform == Platform.FANDUEL
+                ),
                 "require_opponent_bring_back": require_bring_back,
                 "minimum_portfolio_bring_backs": (
                     1 if slate.sport == Sport.NFL and require_qb_stack else 0
                 ),
                 "minimum_stack_projection": 7 if require_qb_stack else 0,
                 "minimum_bring_back_projection": 7 if require_qb_stack and require_bring_back else 0,
+                "low_owned_threshold": (
+                    5
+                    if slate.sport == Sport.NFL and ownership_coverage >= .75
+                    else None
+                ),
+                "maximum_low_owned_players": (
+                    2
+                    if slate.sport == Sport.NFL and ownership_coverage >= .75
+                    else None
+                ),
                 "second_tight_end_minimum_projection": (
                     9 if slate.sport == Sport.NFL else 0
                 ),
@@ -2957,6 +3377,14 @@ if generate_clicked:
                     slate.sport == Sport.NFL
                 ),
                 "avoid_opposing_running_backs": slate.sport == Sport.NFL,
+                "avoid_unsupported_same_team_running_backs": (
+                    slate.sport == Sport.CFB
+                ),
+                "supported_same_team_running_backs": tuple(sorted(
+                    players[player_id].name
+                    for player_id in supported_same_team_running_back_ids
+                    if player_id in players
+                )),
             })
         else:
             lineup_settings.update({
@@ -3000,6 +3428,12 @@ if generate_clicked:
         ]
         if slate.contest_format == ContestFormat.SINGLE_GAME:
             lineup_settings["minimum_portfolio_p90_ratio"] = .80
+            lineup_settings["showdown_generation"] = {
+                "schema_version": 1,
+                "attempts": showdown_attempts,
+                "selected_attempt_index": len(showdown_attempts) - 1,
+                "generation_warning": generation_warning,
+            }
         created_at = datetime.now(timezone.utc)
         run_id = (
             f"{created_at:%Y%m%dT%H%M%SZ}-{slate.platform.value}-"
@@ -3007,6 +3441,20 @@ if generate_clicked:
         )
         resolved_label = run_label.strip() or created_at.astimezone().strftime("%a %b %-d, %-I:%M %p")
         input_snapshots = {}
+        if slate.sport == Sport.NFL:
+            input_snapshots["nfl-projection-stages.json"] = json.dumps({
+                "schema_version": 1,
+                "stages": {
+                    name: [asdict(item) for item in stage]
+                    for name, stage in (
+                        ("saved_base", canonical_base_projections),
+                        ("before_current_roles", base_projections),
+                        ("after_current_roles", role_adjusted_projections),
+                        ("before_weekly_context", control_projections),
+                        ("after_weekly_context", weather_adjusted_projections),
+                    )
+                },
+            }).encode()
         if snapshot := st.session_state.get("projection_input_snapshot"):
             input_snapshots[
                 st.session_state.get("projection_input_snapshot_name")
@@ -3020,6 +3468,8 @@ if generate_clicked:
             input_snapshots["cfb-weekly-context.json"] = cfb_weekly_snapshot
         if cfb_news_snapshot := st.session_state.get("cfb_news_snapshot"):
             input_snapshots["cfb-team-news.json"] = cfb_news_snapshot
+        if cfb_usage_snapshot := st.session_state.get("cfb_usage_snapshot"):
+            input_snapshots["cfb-player-usage.json"] = cfb_usage_snapshot
         if ownership_snapshot := st.session_state.get("ownership_content"):
             input_snapshots["uploaded-ownership.csv"] = ownership_snapshot
         if consensus_snapshot := st.session_state.get("external_projection_content"):

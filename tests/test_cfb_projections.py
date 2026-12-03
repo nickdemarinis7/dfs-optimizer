@@ -7,6 +7,7 @@ from pathlib import Path
 
 from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate, Sport
 from dfs_optimizer.services.cfb_projections import (
+    apply_cfb_salary_market_prior,
     apply_cfb_game_lines,
     build_cfb_projections_from_file,
     cfb_consensus_lines_csv,
@@ -21,6 +22,42 @@ from dfs_optimizer.data_sources import CFBConsensusLine
 
 
 class CFBProjectionTests(unittest.TestCase):
+    def test_salary_market_prior_only_nudges_position_relative_disagreement(self) -> None:
+        players = tuple(
+            Player(
+                player_id, player_id, Position.WR, (Position.WR, Position.FLEX),
+                salary, "AAA", "BBB", "AAA@BBB",
+            )
+            for player_id, salary in (
+                ("expensive-low", 9_000),
+                ("middle-a", 7_000),
+                ("middle-b", 6_000),
+                ("cheap-high", 4_000),
+            )
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.CLASSIC, players,
+            "players.csv", Sport.CFB,
+        )
+        projections = (
+            Projection(
+                "expensive-low", "AAA", 10, platform_id="expensive-low",
+                floor=5, ceiling=20, p10=2, p25=5, p75=15, p90=20,
+            ),
+            Projection("middle-a", "AAA", 12, platform_id="middle-a"),
+            Projection("middle-b", "AAA", 14, platform_id="middle-b"),
+            Projection("cheap-high", "AAA", 20, platform_id="cheap-high"),
+        )
+
+        adjusted = {
+            item.platform_id: item
+            for item in apply_cfb_salary_market_prior(slate, projections)
+        }
+
+        self.assertEqual(adjusted["expensive-low"].projected_points, 11.2)
+        self.assertEqual(adjusted["expensive-low"].ceiling, 22.4)
+        self.assertEqual(adjusted["cheap-high"].projected_points, 17.6)
+
     def test_recent_repeated_usage_clears_routine_availability_gate(self) -> None:
         projections = (
             Projection(
@@ -347,6 +384,88 @@ class CFBProjectionTests(unittest.TestCase):
             declining = build_cfb_projections_from_file(slate, source, 5)[0]
 
         self.assertLess(declining.projected_points, stable.projected_points)
+        self.assertEqual(stable.opportunity_stability, 1.0)
+        self.assertAlmostEqual(declining.opportunity_stability, .1)
+
+    def test_sustained_low_production_decays_old_breakout_ceiling(self) -> None:
+        player = Player(
+            "trend-rb", "Trend Runner", Position.RB,
+            (Position.RB, Position.FLEX, Position.SUPER_FLEX), 6500,
+            "AAA", "BBB", "AAA@BBB 10/10/2026 12:00PM ET",
+            platform_average=16,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,),
+            "DKSalaries-2026.csv", Sport.CFB,
+        )
+        headers = (
+            "game_id,season,week,team,opponent,yards_to_goal,down,distance,"
+            "completion_player,completion_yds,rush_player,rush_yds,"
+            "reception_player,reception_yds,target_player,"
+            "interception_thrown_player,interception_thrown_stat,"
+            "touchdown_player\n"
+        )
+        rows = []
+        # Two productive games followed by three games with the same four
+        # carries but very little production. Stable volume must not preserve
+        # the old breakout ceiling or a low bust label.
+        for week, yards, touchdown in (
+            (1, 25, True), (2, 25, True),
+            (3, 2, False), (4, 2, False), (5, 2, False),
+        ):
+            for carry in range(4):
+                scorer = "Trend Runner" if touchdown and carry == 0 else ""
+                rows.append(
+                    f"{week},2026,{week},Alpha,Beta,50,1,10,,,"
+                    f"Trend Runner,{yards},,,,,,{scorer}\n"
+                )
+        content = headers + "".join(rows)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "stats.csv"
+            source.write_text(content, encoding="utf-8")
+            projection = build_cfb_projections_from_file(slate, source, 6)[0]
+
+        self.assertGreaterEqual(projection.bust_probability or 0, .55)
+        self.assertLess(projection.projected_points, 10)
+        self.assertLess(projection.ceiling or 99, 20)
+        self.assertEqual(projection.opportunity_stability, 1.0)
+
+    def test_recent_high_value_opportunities_raise_forecast(self) -> None:
+        player = Player(
+            "quality-rb", "Quality Runner", Position.RB,
+            (Position.RB, Position.FLEX, Position.SUPER_FLEX), 5500,
+            "AAA", "BBB", "AAA@BBB 10/10/2026 12:00PM ET",
+            platform_average=10,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,),
+            "DKSalaries-2026.csv", Sport.CFB,
+        )
+        headers = (
+            "game_id,season,week,team,opponent,yards_to_goal,down,distance,"
+            "completion_player,completion_yds,rush_player,rush_yds,"
+            "reception_player,reception_yds,target_player,"
+            "interception_thrown_player,interception_thrown_stat,"
+            "touchdown_player\n"
+        )
+        ordinary = "".join(
+            f"{week},2026,{week},Alpha,Beta,60,1,10,,,Quality Runner,5,,,,,,\n"
+            for week in range(1, 5) for _ in range(5)
+        )
+        valuable = "".join(
+            f"{week},2026,{week},Alpha,Beta,{3 if week >= 3 else 60},"
+            f"{3 if week >= 3 else 1},{8 if week >= 3 else 10},,,"
+            "Quality Runner,5,,,,,,\n"
+            for week in range(1, 5) for _ in range(5)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "stats.csv"
+            source.write_text(headers + ordinary, encoding="utf-8")
+            baseline = build_cfb_projections_from_file(slate, source, 5)[0]
+            source.write_text(headers + valuable, encoding="utf-8")
+            enhanced = build_cfb_projections_from_file(slate, source, 5)[0]
+
+        self.assertGreater(enhanced.projected_points, baseline.projected_points)
 
     def test_game_lines_apply_capped_implied_total_adjustments(self) -> None:
         slate = Slate(

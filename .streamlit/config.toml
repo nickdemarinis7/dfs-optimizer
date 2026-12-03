@@ -1,40 +1,42 @@
 [theme]
-base = "light"
+base = "dark"
 font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
 headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&display=swap"
 baseFontSize = 16
 baseFontWeight = 400
 headingFontSizes = ["2.25rem", "1.55rem", "1.2rem", "1rem", ".9rem", ".8rem"]
 headingFontWeights = [650, 620, 600, 600, 600, 600]
-baseRadius = "16px"
+baseRadius = "18px"
 buttonRadius = "full"
 showWidgetBorder = true
 linkUnderline = false
 
 [theme.light]
 primaryColor = "#6D28D9"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F5F5F7"
-textColor = "#1D1D1F"
+backgroundColor = "#FBFAFD"
+secondaryBackgroundColor = "#F2EFF7"
+textColor = "#18151F"
 linkColor = "#5B21B6"
-borderColor = "#D2D2D7"
-dataframeBorderColor = "#E5E5EA"
-dataframeHeaderBackgroundColor = "#F5F5F7"
+borderColor = "#DCD6E6"
+dataframeBorderColor = "#E4DFEA"
+dataframeHeaderBackgroundColor = "#F2EFF7"
+chartCategoricalColors = ["#6D28D9", "#147CD1", "#218C2A", "#F46A1F", "#C026D3", "#0F766E"]
 
 [theme.dark]
 primaryColor = "#A78BFA"
-backgroundColor = "#0B0D12"
-secondaryBackgroundColor = "#161922"
-textColor = "#F4F4F5"
+backgroundColor = "#0A0910"
+secondaryBackgroundColor = "#17141F"
+textColor = "#F7F5FA"
 linkColor = "#C4B5FD"
-borderColor = "#303440"
-dataframeBorderColor = "#303440"
-dataframeHeaderBackgroundColor = "#1C202A"
+borderColor = "#342F40"
+dataframeBorderColor = "#342F40"
+dataframeHeaderBackgroundColor = "#1E1A28"
 redColor = "#FB7185"
 orangeColor = "#FDBA74"
 greenColor = "#4ADE80"
 blueColor = "#60A5FA"
 violetColor = "#A78BFA"
+chartCategoricalColors = ["#A78BFA", "#60A5FA", "#4ADE80", "#FB923C", "#E879F9", "#2DD4BF"]
 
 [theme.light.sidebar]
 backgroundColor = "#F5F5F7"
@@ -43,10 +45,10 @@ textColor = "#1D1D1F"
 borderColor = "#D2D2D7"
 
 [theme.dark.sidebar]
-backgroundColor = "#11141B"
-secondaryBackgroundColor = "#1C202A"
+backgroundColor = "#100E16"
+secondaryBackgroundColor = "#1E1A28"
 textColor = "#F4F4F5"
-borderColor = "#303440"
+borderColor = "#342F40"
 
 [client]
 toolbarMode = "minimal"

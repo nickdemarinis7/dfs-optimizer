@@ -16,6 +16,9 @@ from dfs_optimizer.models import (
     Slate,
 )
 from dfs_optimizer.rules import nfl_scoring_for
+from .historical import _team_opportunity_shares, _team_opportunity_totals
+
+RETURNING_RECEIVER_COMPETITION = "Recent target loss with returning receiver: "
 
 
 def add_historical_ranges(
@@ -34,9 +37,11 @@ def add_historical_ranges(
     offense = defaultdict(list)
     kickers = defaultdict(list)
     offense_rows = defaultdict(list)
+    eligible_player_rows = []
     for row in _rows(player_files):
         if row.get("season_type") != "REG" or not _before(row, target_season, target_week):
             continue
+        eligible_player_rows.append(row)
         stats = OffensiveStatLine(
             passing_yards=_number(row, "passing_yards"),
             passing_touchdowns=_number(row, "passing_tds"),
@@ -74,6 +79,7 @@ def add_historical_ranges(
             )
         )
         offense_rows[_normalize(row.get("player_display_name", ""))].append(row)
+    team_opportunity_totals = _team_opportunity_totals(eligible_player_rows)
 
     snap_rows = defaultdict(list)
     for row in _rows(snap_files):
@@ -125,6 +131,28 @@ def add_historical_ranges(
             ((int(row["season"]), int(row["week"])), scoring.score_defense(stats))
         )
 
+    returning_receivers = defaultdict(list)
+    for rows in offense_rows.values():
+        for row in rows:
+            team = row.get("team", "")
+            weeks = current_team_weeks.get(team)
+            if (
+                not weeks or int(row["season"]) != target_season
+                or int(row["week"]) != max(weeks)
+                or row.get("position") not in {"WR", "TE"}
+                or _number(row, "targets") < 7
+            ):
+                continue
+            name = row["player_display_name"]
+            active_weeks = {
+                int(snap["week"])
+                for snap in snap_rows.get((_normalize(name), team), ())
+                if int(snap["season"]) == target_season
+                and _number(snap, "offense_pct") > 0
+            }
+            if _recent_return_streak(weeks, active_weeks) == 1:
+                returning_receivers[team].append(name)
+
     players = {player.platform_id: player for player in slate.players}
     enriched = []
     for projection in projections:
@@ -148,17 +176,33 @@ def add_historical_ranges(
             _opportunities(player.primary_position, row) for row in usage_rows
         ] if player is not None else []
         opportunity_retention = _recent_retention(opportunities)
+        team_share_retention = _recent_retention([
+            value for value in _team_opportunity_shares(
+                player.primary_position,
+                usage_rows,
+                team_opportunity_totals,
+                player.team,
+            )
+            if value is not None
+        ]) if player is not None else None
         player_snaps = sorted(
-            snap_rows.get((_normalize(projection.name), player.team), ())
-            if player is not None else (),
+            (
+                row for row in snap_rows.get((_normalize(projection.name), player.team), ())
+                if _number(row, "offense_pct") > 0 or _number(row, "offense_snaps") > 0
+            ) if player is not None else (),
             key=lambda row: int(row.get("week") or 0),
             reverse=True,
         )[:games_used]
         snap_retention = _recent_retention([
             _number(row, "offense_pct") for row in player_snaps
         ])
+        volume_retention = (
+            team_share_retention
+            if team_share_retention is not None
+            else opportunity_retention
+        )
         stability_signals = [
-            value for value in (opportunity_retention, snap_retention)
+            value for value in (volume_retention, snap_retention)
             if value is not None
         ]
         opportunity_stability = min(stability_signals) if stability_signals else None
@@ -179,6 +223,19 @@ def add_historical_ranges(
             "data_age_periods": max(0, target_week - 1 - latest_week) if latest_week else None,
             "recent_return_games": recent_return_games,
         }
+        if (
+            player and player.primary_position in {Position.WR, Position.TE}
+            and returning_receivers[player.team] and len(usage_rows) >= 3
+            and int(usage_rows[0]["week"]) == max(current_team_weeks[player.team])
+            and all(row.get("team") == player.team for row in usage_rows[:3])
+            and min(opportunities[1:3]) >= 5
+            and opportunities[0] <= .5 * (opportunities[1] + opportunities[2]) / 2
+        ):
+            metadata["confidence_reasons"] = projection.confidence_reasons + tuple(
+                RETURNING_RECEIVER_COMPETITION + name
+                for name in returning_receivers[player.team]
+                if _normalize(name) != _normalize(player.name)
+            )
         if not scores:
             point = projection.projected_points
             enriched.append(replace(

@@ -45,3 +45,39 @@ def test_matches_alignment_and_depth_to_salary_receiver() -> None:
     assert contexts[0].depth_chart_position == 1
     assert contexts[0].alignment == "RIGHT"
     assert contexts[0].role_note == "Ourlads RWR depth role"
+
+
+def test_parses_and_blocks_practice_squad_skill_players() -> None:
+    content = """
+    <table>
+      <tr><td colspan="12">Practice Squad - Houston Texans</td></tr>
+      <tr><td>HOU</td><td>WR</td><td>82</td><td>Bond, Lewis 26/6</td>
+          <td>31</td><td>Pitsenberger, Joshua CF26</td></tr>
+      <tr><td colspan="12">Practice Squad - Indianapolis Colts</td></tr>
+      <tr><td>IND</td><td>RB</td><td>36</td><td>Booth, Davon SF26</td></tr>
+    </table>
+    """
+    entries = parse_nfl_receiver_depth_charts(content)
+    assert {item.name for item in entries} == {
+        "Lewis Bond", "Joshua Pitsenberger", "Davon Booth",
+    }
+    assert all(item.practice_squad for item in entries)
+    slate = Slate(
+        Platform.DRAFTKINGS,
+        ContestFormat.SINGLE_GAME,
+        (
+            Player("bond", "Lewis Bond", Position.WR, (Position.WR,),
+                   200, "HOU", "IND", "IND@HOU"),
+            Player("booth", "Davon Booth", Position.RB, (Position.RB,),
+                   200, "IND", "HOU", "IND@HOU"),
+        ),
+        "salary.csv",
+        Sport.NFL,
+    )
+
+    contexts = match_ourlads_nfl_receiver_context(slate, entries)
+
+    assert {item.platform_id for item in contexts} == {"bond", "booth"}
+    assert all(item.active is False for item in contexts)
+    assert all(item.depth_chart_position == 99 for item in contexts)
+    assert all(item.role_note == "Ourlads practice squad" for item in contexts)

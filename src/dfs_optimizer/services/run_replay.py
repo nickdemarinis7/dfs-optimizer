@@ -14,11 +14,13 @@ import zipfile
 from dfs_optimizer.importers import match_projections
 from dfs_optimizer.models import ContestFormat, Platform, Projection, Sport
 from dfs_optimizer.optimization import ClassicOptimizationSettings, generate_classic_lineups
+from dfs_optimizer.data_sources.cfb_usage import load_cfb_player_usage_snapshot
 
 from .cfb_projections import (
     CFB_FORECAST_MODEL_VERSION,
     apply_cfb_game_lines,
     build_cfb_projections_from_file,
+    infer_cfb_team_names_from_file,
     restore_verified_cfb_starters,
     estimate_cfb_ownership,
 )
@@ -26,6 +28,7 @@ from .cfb_weekly_context import (
     apply_cfb_weekly_context,
     load_cfb_weekly_context_snapshot,
 )
+from .cfb_usage import apply_cfb_player_usage
 from .confidence import apply_projection_confidence
 from .opportunity import apply_opportunity_risk
 from .ownership import apply_saved_ownership_calibration
@@ -126,6 +129,10 @@ def replay_run_archive(content: bytes | str | Path) -> ArchiveReplayReport:
             archive.read("inputs/cfb-weekly-context.json")
             if "inputs/cfb-weekly-context.json" in archive.namelist() else None
         )
+        usage_content = (
+            archive.read("inputs/cfb-player-usage.json")
+            if "inputs/cfb-player-usage.json" in archive.namelist() else None
+        )
         if settings.get("ownership_source") == "uploaded" and ownership_content is None:
             return ArchiveReplayReport(
                 True, (), False,
@@ -142,12 +149,18 @@ def replay_run_archive(content: bytes | str | Path) -> ArchiveReplayReport:
         history_path = Path(directory) / "cfb-history.csv"
         history_path.write_bytes(history_content)
         rebuilt = build_cfb_projections_from_file(slate, history_path, target_week)
+        team_names = infer_cfb_team_names_from_file(slate, history_path)
     if lines_content:
         rebuilt, _ = apply_cfb_game_lines(slate, rebuilt, lines_content)
     if weekly_content:
         weekly_context, _ = load_cfb_weekly_context_snapshot(weekly_content)
         rebuilt, _ = apply_cfb_weekly_context(
             slate, rebuilt, weekly_context
+        )
+    if usage_content:
+        rebuilt, _ = apply_cfb_player_usage(
+            slate, rebuilt, load_cfb_player_usage_snapshot(usage_content),
+            team_names,
         )
     contexts = _contexts_from_settings(slate, settings)
     rebuilt = restore_verified_cfb_starters(slate, rebuilt, contexts)
@@ -292,16 +305,22 @@ def _rebuild_lineups(slate, projections, settings):
     ids = lambda names: frozenset(
         ids_by_name[name] for name in names if name in ids_by_name
     )
-    exposure_limits = tuple(
-        (ids_by_name[item["player"]], float(item["maximum_exposure"]))
-        for item in settings.get("automatic_player_exposure_limits", ())
-        if item.get("player") in ids_by_name
-    )
+    exposure_limit_by_id: dict[str, float] = {}
+    for item in settings.get("automatic_player_exposure_limits", ()):
+        if item.get("player") not in ids_by_name:
+            continue
+        player_id = ids_by_name[item["player"]]
+        limit = float(item["maximum_exposure"])
+        exposure_limit_by_id[player_id] = min(
+            limit, exposure_limit_by_id.get(player_id, 1.0)
+        )
+    exposure_limits = tuple(sorted(exposure_limit_by_id.items()))
     optimization_settings = ClassicOptimizationSettings(
         locked_player_ids=ids(settings.get("locked_players", ())),
         excluded_player_ids=ids(settings.get("excluded_players", ())),
         limited_player_ids=ids(settings.get("maximum_once_players", ())),
         player_exposure_limits=exposure_limits,
+        fragile_player_ids=ids(settings.get("cfb_fragile_players", ())),
         secondary_role_player_ids=ids(settings.get("secondary_role_players", ())),
         maximum_secondary_role_players=settings.get(
             "maximum_secondary_role_players_per_lineup"
@@ -310,10 +329,23 @@ def _rebuild_lineups(slate, projections, settings):
             settings.get("secondary_role_upside_exception_ratio") or .95
         ),
         maximum_fragile_players=settings.get("maximum_fragile_players_per_lineup"),
+        minimum_fragile_player_ceiling=float(
+            settings.get("minimum_fragile_player_ceiling") or 0
+        ),
         qb_stack_size=1 if settings.get("require_qb_stack") else 0,
+        stack_each_quarterback=bool(
+            settings.get("stack_each_quarterback", True)
+        ),
+        minimum_quarterbacks=int(settings.get("minimum_quarterbacks") or 0),
         require_opponent_bring_back=bool(settings.get("require_opponent_bring_back")),
         ceiling_weight=.3,
         ownership_penalty=float(settings.get("ownership_penalty") or 0),
+        low_owned_threshold=float(settings.get("low_owned_threshold") or 5),
+        maximum_low_owned_players=(
+            int(settings["maximum_low_owned_players"])
+            if settings.get("maximum_low_owned_players") is not None
+            else None
+        ),
         minimum_stack_projection=float(settings.get("minimum_stack_projection") or 0),
         minimum_bring_back_projection=float(
             settings.get("minimum_bring_back_projection") or 0
@@ -326,13 +358,19 @@ def _rebuild_lineups(slate, projections, settings):
         minimum_portfolio_bring_backs=int(
             settings.get("minimum_portfolio_bring_backs") or 0
         ),
+        avoid_unsupported_same_team_running_backs=bool(
+            settings.get("avoid_unsupported_same_team_running_backs")
+        ),
+        supported_same_team_running_back_ids=ids(
+            settings.get("supported_same_team_running_backs", ())
+        ),
     )
     count = int(settings.get("lineups") or 1)
     include_ceiling = settings.get("ceiling_lineup_number") is not None
     weights = None
     if include_ceiling:
         weights = (
-            (.15, .40, .70) if count == 3
+            (.15, .45, .85) if slate.sport == Sport.CFB and count == 3
             else (*([.3] * (count - 1)), .7)
         )
     return generate_classic_lineups(
@@ -345,6 +383,9 @@ def _rebuild_lineups(slate, projections, settings):
         maximum_qb_exposure=float(settings.get("maximum_qb_exposure") or 1),
         maximum_dst_exposure=float(settings.get("maximum_dst_exposure") or 1),
         lineup_ceiling_weights=weights,
+        minimum_projection_ratio=float(
+            settings.get("minimum_projection_ratio") or 0
+        ),
     )
 
 

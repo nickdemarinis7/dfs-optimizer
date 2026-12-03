@@ -1,0 +1,63 @@
+game_id,team,player,routes,targets,dropbacks,dropback_source,observation_source
+2026_06_NYJ_NE,NYJ,Garrett Wilson,33,6,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_06_NYJ_NE,NYJ,Omar Cooper Jr.,28,7,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_06_NYJ_NE,NYJ,Mason Taylor,23,6,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_06_NYJ_NE,NYJ,Kenyon Sadiq,12,3,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_06_NYJ_NE,NYJ,Tim Patrick,22,3,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_07_MIA_NYJ,NYJ,Garrett Wilson,29,3,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_07_MIA_NYJ,NYJ,Omar Cooper Jr.,23,5,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_07_MIA_NYJ,NYJ,Mason Taylor,22,6,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_07_MIA_NYJ,NYJ,Kenyon Sadiq,12,1,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_07_MIA_NYJ,NYJ,Adonai Mitchell,18,1,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_08_LV_NYJ,NYJ,Garrett Wilson,34,12,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_08_LV_NYJ,NYJ,Mason Taylor,19,5,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_08_LV_NYJ,NYJ,Kenyon Sadiq,15,2,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_08_LV_NYJ,NYJ,Adonai Mitchell,26,9,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_08_PHI_WAS,PHI,Makai Lemon,42,8,43,User-supplied dropbacks,PFF receiving report screenshot
+2026_08_PHI_WAS,PHI,Darius Cooper,42,6,43,User-supplied dropbacks,PFF receiving report screenshot
+2026_08_PHI_WAS,PHI,Dallas Goedert,28,4,43,User-supplied dropbacks,PFF receiving report screenshot
+2026_08_PHI_WAS,PHI,Marquise Brown,25,2,43,User-supplied dropbacks,PFF receiving report screenshot
+2026_08_PHI_WAS,PHI,Eli Stowers,10,3,43,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYG_PHI,PHI,Makai Lemon,46,9,48,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYG_PHI,PHI,Darius Cooper,43,7,48,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYG_PHI,PHI,Dallas Goedert,37,6,48,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYG_PHI,PHI,Marquise Brown,26,1,48,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYG_PHI,PHI,Eli Stowers,4,1,48,User-supplied dropbacks,PFF receiving report screenshot
+2026_11_PIT_PHI,PHI,Makai Lemon,21,3,24,User-supplied dropbacks,PFF receiving report screenshot
+2026_11_PIT_PHI,PHI,Darius Cooper,22,5,24,User-supplied dropbacks,PFF receiving report screenshot
+2026_11_PIT_PHI,PHI,Dallas Goedert,18,1,24,User-supplied dropbacks,PFF receiving report screenshot
+2026_11_PIT_PHI,PHI,DeVonta Smith,23,10,24,User-supplied dropbacks,PFF receiving report screenshot
+2026_09_NYJ_KC,NYJ,Omar Cooper Jr.,,11,,,Local weekly player stats
+2026_08_LV_NYJ,NYJ,Omar Cooper Jr.,,,35,PFF QB dropbacks,PFF receiving screenshot has no Cooper row
+2026_10_CAR_NO,CAR,Chuba Hubbard,17,5,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Tommy Tremble,17,5,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Tetairoa McMillan,31,6,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Trevor Etienne,5,2,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,John Metchie III,12,1,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Mitchell Evans,11,1,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Darren Waller,24,4,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_10_CAR_NO,CAR,Jalen Coker,32,4,35,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Mitchell Evans,11,5,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Tetairoa McMillan,29,8,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Trevor Etienne,4,1,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Darren Waller,18,3,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Jalen Coker,29,7,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Tommy Tremble,19,1,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,Brycen Tremayne,5,1,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_11_BAL_CAR,CAR,John Metchie III,10,2,33,PFF QB dropbacks,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Bauer Sharp,10,4,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Kenneth Gainwell,13,4,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Emeka Egbuka,51,8,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Ted Hurst,37,6,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Sean Tucker,8,1,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Chris Godwin,47,8,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Tez Johnson,20,3,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Bucky Irving,32,2,,,PFF receiving report screenshot
+2026_12_CAR_TB,TB,Cade Otton,41,8,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Jalen Coker,25,7,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Mitchell Evans,14,4,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Tetairoa McMillan,28,6,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Chuba Hubbard,20,4,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Darren Waller,18,2,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,John Metchie III,6,1,,,PFF receiving report screenshot
+2026_12_CAR_TB,CAR,Tommy Tremble,24,2,,,PFF receiving report screenshot

@@ -47,34 +47,87 @@ class ContestResults:
 
 
 def import_fanduel_results(path: str | Path) -> ContestResults:
+    path = Path(path)
+    return import_contest_results_content(path.read_bytes(), path.name)
+
+
+def import_contest_results_content(
+    content: bytes,
+    filename: str,
+) -> ContestResults:
+    """Import scored field entries and player outcomes from DK or FD exports."""
+    text = _results_text(content, filename)
     entries: dict[str, FieldEntry] = {}
-    players: dict[str, PlayerResult] = {}
-    with Path(path).open(encoding="utf-8-sig", newline="") as handle:
-        for row_number, row in enumerate(csv.DictReader(handle), start=2):
-            try:
-                entry_id = row["EntryId"]
-                if entry_id not in entries:
-                    lineup = tuple(part.strip() for part in row["Lineup"].split(",") if part.strip())
-                    entries[entry_id] = FieldEntry(
-                        entry_id=entry_id,
-                        rank=int(row["Rank"]),
-                        entry_name=row["EntryName"],
-                        points=_optional_float(row["Points"]),
-                        lineup=lineup,
-                    )
-                name = row.get("Player", "").strip()
-                if name and name not in players:
-                    players[name] = PlayerResult(
-                        name=name,
-                        position=row["Roster Position"].strip(),
-                        drafted_percent=float(row["%Drafted"].strip().rstrip("%")),
-                        fantasy_points=float(row["FPTS"]),
-                    )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"invalid FanDuel result row {row_number}: {exc}") from exc
+    candidates: dict[str, list[tuple[str, PlayerResult]]] = {}
+    for row_number, row in enumerate(
+        csv.DictReader(io.StringIO(text)), start=2
+    ):
+        try:
+            entry_id = row["EntryId"]
+            if entry_id not in entries:
+                lineup = tuple(
+                    part.strip() for part in row["Lineup"].split(",")
+                    if part.strip()
+                )
+                entries[entry_id] = FieldEntry(
+                    entry_id=entry_id,
+                    rank=int(row["Rank"]),
+                    entry_name=row["EntryName"],
+                    points=_optional_float(row["Points"]),
+                    lineup=lineup,
+                )
+            raw_name = row.get("Player", "").strip()
+            name = re.sub(r"\s+\([^()]+\)\s*$", "", raw_name)
+            if name:
+                role = row.get("Roster Position", "").strip()
+                result = PlayerResult(
+                    name=name,
+                    position=role,
+                    drafted_percent=float(row["%Drafted"].strip().rstrip("%")),
+                    fantasy_points=float(row["FPTS"]),
+                )
+                candidates.setdefault(_normalize_result_name(name), []).append(
+                    (role, result)
+                )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"invalid contest result row {row_number}: {exc}"
+            ) from exc
     if not entries:
-        raise ValueError("FanDuel result file contains no entries")
-    return ContestResults(tuple(entries.values()), tuple(players.values()))
+        raise ValueError("contest results contain no entries")
+    players = []
+    for rows in candidates.values():
+        result = next(
+            (item for role, item in rows if role == "FLEX"), rows[0][1]
+        )
+        role_ownership = {
+            role: item.drafted_percent for role, item in rows if role
+        }
+        if role_ownership:
+            result = PlayerResult(
+                result.name,
+                result.position,
+                sum(role_ownership.values()),
+                result.fantasy_points,
+            )
+        players.append(result)
+    return ContestResults(tuple(entries.values()), tuple(players))
+
+
+def _results_text(content: bytes, filename: str) -> str:
+    if Path(filename).suffix.casefold() != ".zip":
+        return content.decode("utf-8-sig")
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = [
+                name for name in archive.namelist()
+                if name.casefold().endswith(".csv")
+            ]
+            if len(names) != 1:
+                raise ValueError("results ZIP must contain exactly one CSV file")
+            return archive.read(names[0]).decode("utf-8-sig")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("results ZIP could not be opened") from exc
 
 
 def import_player_results_content(

@@ -16,6 +16,7 @@ from dfs_optimizer.optimization import (
     optimize_single_game_lineup,
 )
 from dfs_optimizer.projections import build_platform_average_projections
+from dfs_optimizer.optimization.single_game import _opposing_defense_candidates
 from dfs_optimizer.services import preflight_lineups
 from dfs_optimizer.services.scenarios import simulate_lineups
 
@@ -78,6 +79,26 @@ class SingleGameTests(unittest.TestCase):
                 self.assertLessEqual(lineup.salary, cap)
                 self.assertEqual(len({entry.player.name for entry in lineup.entries}), 6)
                 self.assertEqual(len({entry.player.team for entry in lineup.entries}), 2)
+
+    def test_simulated_objective_changes_selection_and_respects_exclusions(self) -> None:
+        matches = match_projections(self.dk, build_platform_average_projections(self.dk))
+        baseline = optimize_single_game_lineup(self.dk, matches)
+        baseline_ids = {entry.player.platform_id for entry in baseline.entries}
+        candidate = next(
+            player.platform_id for player in self.dk.players
+            if player.platform_id not in baseline_ids
+            and player.platform_id in matches.by_player_id
+            and player.salary < 5_000
+        )
+        settings = SingleGameOptimizationSettings(simulated_objectives=((candidate, 100, 150),))
+        simulated = optimize_single_game_lineup(self.dk, matches, settings=settings)
+        excluded = optimize_single_game_lineup(
+            self.dk, matches, settings=replace(settings, excluded_player_ids=frozenset({candidate})),
+        )
+
+        self.assertIn(candidate, {entry.player.platform_id for entry in simulated.entries})
+        self.assertNotIn(candidate, {entry.player.platform_id for entry in excluded.entries})
+        self.assertLessEqual(simulated.salary, simulated.salary_cap)
 
     def test_showdown_lock_requires_player_in_every_generated_lineup(self) -> None:
         projections = build_platform_average_projections(self.dk)
@@ -365,6 +386,7 @@ class SingleGameTests(unittest.TestCase):
             },
         )
 
+        diagnostics = []
         lineups = generate_single_game_3max_portfolio(
             self.dk,
             enhanced,
@@ -373,8 +395,14 @@ class SingleGameTests(unittest.TestCase):
                 maximum_players_per_team=4,
             ),
             minimum_p90_ratio=.65,
+            candidate_diagnostics=diagnostics,
         )
 
+        attempt, = diagnostics
+        selected = [row for row in attempt["candidates"] if row["selected_as"]]
+        self.assertEqual(len(selected), 3)
+        self.assertTrue(all(row["passed_p90_floor"] for row in selected))
+        self.assertIn(receiver.platform_id, attempt["generated_by_multiplier"])
         self.assertIn(
             receiver.platform_id,
             {lineup.entries[0].player.platform_id for lineup in lineups},
@@ -520,6 +548,37 @@ class SingleGameTests(unittest.TestCase):
             item.p90 for item in simulate_lineups(lineups, simulations=1_000)
         ]
         self.assertGreaterEqual(min(simulated_p90), max(simulated_p90) * .80)
+
+    def test_opposing_defense_candidates_fade_the_quarterback(self) -> None:
+        matches = match_projections(self.dk, build_platform_average_projections(self.dk))
+        qb = next(
+            player for player in self.dk.players
+            if player.primary_position == Position.QB
+            and player.platform_id in matches.by_player_id
+        )
+        settings = SingleGameOptimizationSettings(
+            multiplier_positions=frozenset({Position.QB, Position.RB, Position.WR, Position.TE}),
+            maximum_dst_opponents=1,
+        )
+        seeds = _opposing_defense_candidates(self.dk, matches, settings, qb.platform_id)
+
+        self.assertTrue(seeds)
+        self.assertEqual(len(seeds), len({lineup.entries[0].player for lineup in seeds}))
+        for lineup in seeds:
+            players = {entry.player for entry in lineup.entries}
+            self.assertNotIn(qb, players)
+            self.assertTrue(any(
+                player.team == qb.opponent and player.primary_position == Position.DST
+                for player in players
+            ))
+            self.assertLessEqual(sum(
+                player.team == qb.team
+                and player.primary_position in {Position.QB, Position.RB, Position.WR, Position.TE}
+                for player in players
+            ), 1)
+            self.assertIn(lineup.entries[0].player.primary_position, settings.multiplier_positions)
+        locked = replace(settings, locked_player_ids=frozenset({qb.platform_id}))
+        self.assertEqual(_opposing_defense_candidates(self.dk, matches, locked, qb.platform_id), ())
 
     def test_joint_showdown_portfolio_represents_required_player(self) -> None:
         projections = build_platform_average_projections(self.dk)

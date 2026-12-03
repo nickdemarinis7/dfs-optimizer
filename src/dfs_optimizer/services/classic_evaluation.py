@@ -24,6 +24,10 @@ class ClassicScorecard:
     roi: float | None
     recurring_misses: tuple[dict, ...]
     prop_evaluation: dict
+    current_model_replay_slates: int
+    average_current_model_score_change: float | None
+    average_current_model_best_change: float | None
+    current_model_projection_mae_change: float | None
     data_gaps: tuple[str, ...]
 
 
@@ -65,7 +69,9 @@ def build_classic_scorecard(
     winnings = sum(item.get("total_winnings") or 0 for item in cost_records)
     gaps = []
     if not filtered:
-        gaps.append("No saved NFL Classic calibration records are available yet.")
+        gaps.append(
+            f"No saved {sport.upper()} Classic calibration records are available yet."
+        )
     if len(filtered) < 3:
         gaps.append("At least three slates are needed before changing strategy defaults.")
     if len(scored) < len(filtered):
@@ -75,6 +81,14 @@ def build_classic_scorecard(
         )
     if ownership_samples == 0:
         gaps.append("No actual contest ownership is available for calibration.")
+    replay_records = tuple(
+        item["cfb_current_model_replay"] for item in filtered
+        if item.get("cfb_current_model_replay")
+    )
+    if sport == "cfb" and not replay_records:
+        gaps.append(
+            "No CFB slates have a saved current-model replay yet."
+        )
 
     return ClassicScorecard(
         records=filtered,
@@ -108,6 +122,19 @@ def build_classic_scorecard(
         roi=(winnings - cost) / cost if cost else None,
         recurring_misses=_recurring_player_misses(filtered),
         prop_evaluation=_evaluate_prop_adjustments(filtered),
+        current_model_replay_slates=len(replay_records),
+        average_current_model_score_change=(
+            mean(item["average_score_change"] for item in replay_records)
+            if replay_records else None
+        ),
+        average_current_model_best_change=(
+            mean(item["best_score_change"] for item in replay_records)
+            if replay_records else None
+        ),
+        current_model_projection_mae_change=(
+            mean(item["projection_mae_change"] for item in replay_records)
+            if replay_records else None
+        ),
         data_gaps=tuple(gaps),
     )
 
@@ -129,6 +156,15 @@ def scorecard_rows(scorecard: ClassicScorecard) -> tuple[dict, ...]:
         ),
         "Lineup zero rate": item.get("lineup_zero_rate"),
         "Strategy": item.get("strategy_version"),
+        "Current average Δ": (
+            item.get("cfb_current_model_replay", {}).get("average_score_change")
+        ),
+        "Current best Δ": (
+            item.get("cfb_current_model_replay", {}).get("best_score_change")
+        ),
+        "Current MAE Δ": (
+            item.get("cfb_current_model_replay", {}).get("projection_mae_change")
+        ),
     } for item in scorecard.records)
 
 

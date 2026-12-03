@@ -1,6 +1,7 @@
 from .projections import (
     HistoricalDataCoverage,
     HistoricalDataPaths,
+    add_verified_active_projection_fallbacks,
     apply_uploaded_projection_consensus,
     apply_uploaded_ownership,
     build_historical_projections,
@@ -12,6 +13,7 @@ from .projections import (
 from .risk import (
     recommended_cfb_maximum_fragile_players,
     recommended_cfb_minimum_projection_ratio,
+    suggest_nfl_classic_downside_player_ids,
     suggest_default_excluded_player_ids,
     suggest_max_once_player_ids,
     suggest_player_exposure_limits,
@@ -36,6 +38,7 @@ from .player_context import (
     PlayerContext,
     PrelockSummary,
     apply_final_status_overrides,
+    apply_nfl_final_status_report,
     final_status_csv_template,
     fetch_player_context,
     import_final_status_csv,
@@ -47,6 +50,7 @@ from .player_context import (
     merge_player_context_sources,
     player_context_csv_template,
     player_context_snapshot,
+    refresh_final_nfl_status_context,
     summarize_prelock_context,
     verified_player_context_ids,
     unverified_selected_player_ids,
@@ -75,6 +79,11 @@ from .preflight import PreflightReport, preflight_lineups
 from .audit import AuditFinding, audit_lineups
 from .run_archive import build_run_archive, save_run_archive
 from .run_replay import ArchiveReplayReport, replay_run_archive
+from .cfb_evaluation import (
+    CFBLineupEvaluation,
+    CFBRunEvaluation,
+    evaluate_cfb_run_archive,
+)
 from .run_history import (
     RunComparison,
     RunContextInputs,
@@ -109,6 +118,7 @@ __all__ = [
     "cfb_consensus_lines_csv",
     "cfb_projection_input_snapshot",
     "build_historical_projections",
+    "add_verified_active_projection_fallbacks",
     "build_cfb_projections",
     "build_cfb_projections_from_file",
     "estimate_cfb_ownership",
@@ -131,6 +141,7 @@ __all__ = [
     "suggest_max_once_player_ids",
     "recommended_cfb_maximum_fragile_players",
     "recommended_cfb_minimum_projection_ratio",
+    "suggest_nfl_classic_downside_player_ids",
     "suggest_player_exposure_limits",
     "suggest_secondary_role_player_ids",
     "trusted_showdown_core_ids",
@@ -141,6 +152,7 @@ __all__ = [
     "PlayerContext",
     "PrelockSummary",
     "apply_final_status_overrides",
+    "apply_nfl_final_status_report",
     "final_status_csv_template",
     "fetch_player_context",
     "import_final_status_csv",
@@ -152,6 +164,7 @@ __all__ = [
     "merge_player_context_sources",
     "player_context_csv_template",
     "player_context_snapshot",
+    "refresh_final_nfl_status_context",
     "summarize_prelock_context",
     "verified_player_context_ids",
     "unverified_selected_player_ids",
@@ -171,6 +184,9 @@ __all__ = [
     "save_run_archive",
     "ArchiveReplayReport",
     "replay_run_archive",
+    "CFBLineupEvaluation",
+    "CFBRunEvaluation",
+    "evaluate_cfb_run_archive",
     "RunComparison",
     "RunContextInputs",
     "RunRecord",

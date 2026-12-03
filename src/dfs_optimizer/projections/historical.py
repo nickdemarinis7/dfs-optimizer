@@ -11,6 +11,11 @@ from dfs_optimizer.importers import PlayerStatProjection, TeamDefenseProjection
 from dfs_optimizer.models import Position, ProjectedDefenseStats, ProjectedKickerStats, ProjectedOffensiveStats, Slate
 
 
+_PLAYER_NAME_ALIASES = {
+    "hollywoodbrown": "marquisebrown",
+}
+
+
 def forecast_from_nflverse(
     slate: Slate,
     player_files: tuple[str | Path, ...],
@@ -47,6 +52,7 @@ def _forecast_players(
         history[_normalize(row.get("player_display_name", ""))].append(row)
         eligible_rows.append(row)
     position_rates = _position_efficiency_rates(eligible_rows)
+    team_opportunity_totals = _team_opportunity_totals(eligible_rows)
     snap_history = defaultdict(dict)
     snap_latest_week = 0
     for row in snap_rows:
@@ -67,7 +73,10 @@ def _forecast_players(
     for player in slate.players:
         if player.primary_position == Position.DST:
             continue
-        player_history = history.get(_normalize(player.name), [])
+        player_name = _normalize(player.name)
+        player_history = history.get(
+            _PLAYER_NAME_ALIASES.get(player_name, player_name), []
+        )
         if not player_history:
             # Team-week padding represents games in which a known player had no
             # usage. It must not manufacture a zero forecast for an unmatched name.
@@ -76,13 +85,17 @@ def _forecast_players(
         player_snap_history = snap_history.get(
             (_normalize(player.name), player.team), {}
         )
-        # A current-team game with no box-score usage is evidence of a zero role
-        # only when the player has a snap record in that game. An injury absence
-        # also has no box-score row, but treating it as zero usage can collapse a
-        # returning starter's forecast (especially a QB) by more than half.
-        # Retain the legacy padding behavior when no snap feed was supplied.
+        # A missing stat row only counts as zero usage with evidence the player
+        # took snaps in the role we project.
+        snap_fields = ("st_snaps", "st_pct") if player.primary_position == Position.K else (
+            "offense_snaps", "offense_pct"
+        )
+        participated = {
+            game_key for game_key, snaps in player_snap_history.items()
+            if any(_float(snaps, field) > 0 for field in snap_fields)
+        }
         for game_key in current_team_weeks.get(player.team, set()):
-            if not snap_rows or game_key in player_snap_history:
+            if game_key in participated:
                 by_game.setdefault(
                     game_key,
                     {"season": str(game_key[0]), "week": str(game_key[1])},
@@ -132,16 +145,32 @@ def _forecast_players(
         opportunity_trend = _role_trend_factor(
             player.primary_position, current_games
         )
+        team_share_trend = _team_share_role_trend_factor(
+            player.primary_position,
+            current_games,
+            team_opportunity_totals,
+            player.team,
+        )
         current_snaps = [
             player_snap_history[game_key]
             for game_key in sorted(
                 current_team_weeks.get(player.team, set()), reverse=True
             )[:games_used]
             if game_key[1] <= snap_latest_week
-            and game_key in player_snap_history
+            and game_key in participated
         ]
         snap_trend = _snap_role_trend_factor(current_snaps)
-        role_trend = min(opportunity_trend, snap_trend)
+        # Prefer pace-neutral team opportunity share when the source supports
+        # it. Raw volume remains the fallback for older/incomplete data.
+        volume_trend = (
+            team_share_trend
+            if team_share_trend is not None
+            else opportunity_trend
+        )
+        role_trend = _combine_role_trends(
+            player.primary_position, volume_trend, snap_trend,
+            current_games, current_snaps,
+        )
         attempts *= role_trend
         carries *= role_trend
         targets *= role_trend
@@ -261,6 +290,11 @@ def _float(row, column):
     return float(value) if value not in (None, "") else 0.0
 
 
+def _optional_float(row, column):
+    value = row.get(column, "")
+    return float(value) if value not in (None, "") else None
+
+
 def _opportunities(position, row):
     if position == Position.QB:
         return _float(row, "attempts") + _float(row, "carries")
@@ -291,6 +325,104 @@ def _role_trend_factor(position, current_games):
     if prior >= 3 and ratio < 0.60:
         return max(0.20, ratio)
     return max(0.75, min(1.15, ratio))
+
+
+def _team_opportunity_totals(rows):
+    """Aggregate weekly team volume used to normalize player opportunity."""
+    totals = defaultdict(
+        lambda: {"attempts": 0.0, "carries": 0.0, "targets": 0.0}
+    )
+    for row in rows:
+        team = row.get("team", "")
+        if not team:
+            continue
+        key = (int(row["season"]), int(row["week"]), team)
+        totals[key]["attempts"] += _float(row, "attempts")
+        totals[key]["carries"] += _float(row, "carries")
+        totals[key]["targets"] += _float(row, "targets")
+    return dict(totals)
+
+
+def _team_share_role_trend_factor(position, current_games, team_totals, team):
+    """Measure a player's recent share of team volume, independent of pace.
+
+    Receivers use target share blended with air-yard share when available.
+    Running backs use their combined carry-and-target share. Quarterbacks use
+    team attempt share. Missing and absence-only samples return ``None`` so the
+    established raw-volume trend remains a safe fallback.
+    """
+    shares = _team_opportunity_shares(
+        position, current_games, team_totals, team
+    )
+    if len(shares) < 3:
+        return None
+    recent = [value for value in shares[:2] if value is not None]
+    prior = [value for value in shares[2:] if value is not None and value > 0]
+    if len(recent) < 2 or not prior or sum(recent) == 0:
+        return None
+    recent_mean = sum(recent) / len(recent)
+    prior_mean = sum(prior) / len(prior)
+    if prior_mean <= 0:
+        return None
+    ratio = recent_mean / prior_mean
+    if prior_mean >= .10 and ratio < .60:
+        return max(.20, ratio)
+    return max(.75, min(1.15, ratio))
+
+
+def _team_opportunity_shares(position, games, team_totals, team):
+    """Return weekly player shares aligned with the supplied game order."""
+    if position == Position.K:
+        return []
+    shares = []
+    for row in games:
+        try:
+            key = (int(row["season"]), int(row["week"]), team)
+        except (KeyError, TypeError, ValueError):
+            shares.append(None)
+            continue
+        totals = team_totals.get(key, {})
+        if position == Position.QB:
+            denominator = totals.get("attempts", 0.0)
+            share = _float(row, "attempts") / denominator if denominator else None
+        elif position == Position.RB:
+            denominator = totals.get("carries", 0.0) + totals.get("targets", 0.0)
+            numerator = _float(row, "carries") + _float(row, "targets")
+            share = numerator / denominator if denominator else None
+        else:
+            target_share = _optional_float(row, "target_share")
+            if target_share is None:
+                denominator = totals.get("targets", 0.0)
+                target_share = (
+                    _float(row, "targets") / denominator if denominator else None
+                )
+            air_share = _optional_float(row, "air_yards_share")
+            share = (
+                target_share * .75 + max(0.0, air_share) * .25
+                if target_share is not None and air_share is not None
+                else target_share
+            )
+        shares.append(share)
+    return shares
+
+
+def _combine_role_trends(position, volume_trend, snap_trend, games, snaps):
+    # The weighted baseline already reflects recent targets. Require snap
+    # evidence from those same games before softening a severe receiving cut.
+    if (
+        position in {Position.WR, Position.TE}
+        and volume_trend < .60
+        and snap_trend >= .80
+        and len(snaps) >= 3
+        and len(games) >= 2
+        and all(
+            (snap["season"], snap["week"]) == (game["season"], game["week"])
+            and _float(snap, "offense_pct") >= .60
+            for game, snap in zip(games[:2], snaps[:2])
+        )
+    ):
+        volume_trend = .75
+    return min(volume_trend, snap_trend)
 
 
 def _snap_role_trend_factor(current_games):

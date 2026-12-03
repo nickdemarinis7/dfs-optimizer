@@ -56,7 +56,7 @@ def fetch_nfl_prop_consensus(
         events_response = requests.get(
             NFL_EVENTS_URL, params={"apiKey": key}, timeout=30
         )
-        events_response.raise_for_status()
+        _raise_api_error(events_response, "current NFL events")
         events = events_response.json()
     except (requests.RequestException, ValueError) as exc:
         raise OSError(f"could not download current NFL events: {exc}") from exc
@@ -84,7 +84,7 @@ def fetch_nfl_prop_consensus(
                 },
                 timeout=30,
             )
-            response.raise_for_status()
+            _raise_api_error(response, "NFL player props")
             payload = response.json()
         except (requests.RequestException, ValueError) as exc:
             raise OSError(f"could not download NFL player props: {exc}") from exc
@@ -94,6 +94,29 @@ def fetch_nfl_prop_consensus(
             pass
         consensus.extend(parse_nfl_prop_consensus(payload, event_id))
     return tuple(consensus), remaining
+
+
+def _raise_api_error(response: requests.Response, context: str) -> None:
+    """Raise an actionable provider error without leaking the API-key URL."""
+    if response.status_code < 400:
+        return
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    code = str(payload.get("error_code") or "").strip()
+    message = str(payload.get("message") or "").strip()
+    if code == "OUT_OF_USAGE_CREDITS":
+        raise OSError(
+            "Odds API usage quota is exhausted (OUT_OF_USAGE_CREDITS). "
+            "Player-prop context will remain unavailable until credits reset "
+            "or the account plan changes."
+        )
+    detail = f"{code}: {message}" if code and message else code or message
+    raise OSError(
+        f"could not download {context}: provider returned HTTP "
+        f"{response.status_code}" + (f" ({detail})" if detail else "")
+    )
 
 
 def parse_nfl_prop_consensus(

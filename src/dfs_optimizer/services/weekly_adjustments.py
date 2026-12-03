@@ -43,13 +43,34 @@ def apply_weekly_projection_context(
         factor = 1.0
         reasons = list(projection.confidence_reasons)
         adjustment_reasons = []
-        if weekly and weekly.weather_source and weekly.wind_mph is not None:
-            wind = weekly.wind_mph
+        roof = (weekly.roof or "").strip().casefold() if weekly else ""
+        outdoor_weather = roof not in {"dome", "closed", "indoors", "indoor"}
+        if weekly and weekly.weather_source and outdoor_weather:
+            wind = weekly.wind_mph or 0
             if player.primary_position in {Position.QB, Position.WR, Position.TE}:
                 factor = .90 if wind >= 25 else .95 if wind >= 20 else .98 if wind >= 16 else 1.0
+                summary = (weekly.weather_summary or "").casefold()
+                adverse_precipitation = (
+                    (weekly.precipitation_probability or 0) >= 50
+                    and any(
+                        word in summary
+                        for word in ("rain", "snow", "storm", "sleet", "shower")
+                    )
+                )
+                if adverse_precipitation:
+                    factor *= .98
+                    message = weekly.weather_summary or "adverse precipitation"
+                    reasons.append(message)
+                    adjustment_reasons.append(message)
+                if weekly.temperature_f is not None and weekly.temperature_f <= 25:
+                    factor *= .98
+                    message = f"kickoff temperature {weekly.temperature_f:.0f}°F"
+                    reasons.append(message)
+                    adjustment_reasons.append(message)
             elif player.primary_position == Position.K and wind >= 20:
                 factor = .97
-            if factor < 1:
+            factor = max(.88, factor)
+            if wind >= 16 and factor < 1:
                 message = f"live kickoff wind {wind:.0f} mph"
                 reasons.append(message)
                 adjustment_reasons.append(message)

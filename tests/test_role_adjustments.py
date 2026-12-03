@@ -1,13 +1,64 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 
 from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate, Sport
 from dfs_optimizer.services.player_context import PlayerContext
-from dfs_optimizer.services.role_adjustments import apply_current_role_adjustments
+from dfs_optimizer.services.role_adjustments import (
+    apply_current_role_adjustments,
+    preserve_showdown_rb1_ceiling,
+)
 
 
 class CurrentRoleAdjustmentTests(unittest.TestCase):
+    def test_preserves_market_confirmed_showdown_rb1_ceiling_only(self) -> None:
+        player = Player(
+            "rb1", "Committee leader", Position.RB, (Position.RB,),
+            7800, "LAC", "BAL", "LAC@BAL", platform_average=8.78,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, (player,), "test"
+        )
+        projection = Projection(
+            player.name, player.team, 5.9, platform_id=player.platform_id,
+            floor=3.6, ceiling=11, p90=10.8, prop_market_count=2,
+            prop_coverage_checked=True,
+        )
+        context = PlayerContext("rb1", 1, None, None, True)
+
+        adjusted, audit = preserve_showdown_rb1_ceiling(
+            slate, (projection,), (context,)
+        )
+
+        self.assertEqual(adjusted[0].projected_points, 5.9)
+        self.assertGreaterEqual(adjusted[0].ceiling, 18)
+        self.assertGreater(adjusted[0].p90, projection.p90)
+        self.assertEqual(len(audit), 1)
+        self.assertIn("without raising the median", audit[0].reason)
+
+    def test_does_not_guard_unconfirmed_or_limited_rb1(self) -> None:
+        player = Player(
+            "rb1", "Unconfirmed", Position.RB, (Position.RB,),
+            7800, "LAC", "BAL", "LAC@BAL", platform_average=8.78,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, (player,), "test"
+        )
+        projection = Projection(
+            player.name, player.team, 5.9, platform_id=player.platform_id,
+            ceiling=11, prop_market_count=1, prop_coverage_checked=True,
+        )
+
+        adjusted, audit = preserve_showdown_rb1_ceiling(
+            slate,
+            (projection,),
+            (PlayerContext("rb1", 1, None, None, True, expected_role="limited"),),
+        )
+
+        self.assertEqual(adjusted, (projection,))
+        self.assertEqual(audit, ())
+
     def test_cfb_reserve_depth_role_reduces_median_and_range(self) -> None:
         player = Player(
             "reserve", "Listed Reserve", Position.WR, (Position.WR,),
@@ -134,6 +185,17 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
         reasons = " ".join(item.reason for item in audit)
         self.assertIn("Unavailable starter", reasons)
         self.assertIn("opponent is starting a replacement quarterback", reasons)
+
+        discounted_slate = replace(slate, players=(
+            replace(players[0], salary=4000, platform_average=32.0, status="IR"),
+            players[1], players[2],
+        ))
+        adjusted, audit = apply_current_role_adjustments(
+            discounted_slate, projections, contexts[1:]
+        )
+        self.assertAlmostEqual(adjusted[0].projected_points, 20.8)
+        self.assertGreaterEqual(adjusted[0].p75, adjusted[0].projected_points)
+        self.assertIn("Unavailable starter", audit[0].reason)
 
     def test_reduces_backup_tight_end_behind_active_te1(self) -> None:
         players = (
@@ -427,7 +489,7 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
             Player(
                 "rb1", "Unavailable lead", Position.RB, (Position.RB,),
                 7000, "WAS", "SF", "WAS@SF", platform_average=9.0,
-                status="IR",
+                status="OUT",
             ),
             Player(
                 "rb2", "Committee replacement", Position.RB, (Position.RB,),
@@ -464,6 +526,57 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
         self.assertEqual(len(audit), 1)
         self.assertIn("unavailable player", audit[0].reason)
 
+    def test_promotes_reordered_rb1_after_higher_usage_starter_is_out(self) -> None:
+        players = (
+            Player(
+                "out", "Unavailable starter", Position.RB, (Position.RB,),
+                9200, "KC", "ATL", "KC@ATL", platform_average=26.42,
+                status="OUT",
+            ),
+            Player(
+                "new1", "Reordered replacement", Position.RB, (Position.RB,),
+                4700, "KC", "ATL", "KC@ATL", platform_average=7.98,
+            ),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, players, "test"
+        )
+        projection = Projection(
+            "Reordered replacement", "KC", 6.27, platform_id="new1",
+            floor=2.0, ceiling=12.0,
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate,
+            (projection,),
+            (PlayerContext("new1", 1, None, None, True),),
+        )
+
+        self.assertGreater(adjusted[0].projected_points, 14)
+        self.assertEqual(len(audit), 1)
+        self.assertIn("unavailable player", audit[0].reason)
+
+    def test_recent_same_position_addition_applies_bounded_reduction(self) -> None:
+        player = Player(
+            "wr", "Incumbent", Position.WR, (Position.WR,),
+            5000, "KC", "ATL", "KC@ATL", platform_average=10,
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test"
+        )
+        projection = Projection("Incumbent", "KC", 10, platform_id="wr")
+        context = PlayerContext(
+            "wr", 1, None, None, True,
+            expected_role="competition", role_note="recent WR acquisition",
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate, (projection,), (context,)
+        )
+
+        self.assertAlmostEqual(adjusted[0].projected_points, 9.3)
+        self.assertIn("competition role", audit[0].reason)
+
     def test_promotes_receiver_when_higher_usage_receiver_is_out(self) -> None:
         players = (
             Player(
@@ -493,6 +606,65 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
         self.assertAlmostEqual(adjusted[0].ceiling, 12.15)
         self.assertEqual(len(audit), 1)
         self.assertIn("WR", audit[0].reason)
+
+    def test_does_not_boost_star_when_lower_usage_receiver_is_out(self) -> None:
+        players = (
+            Player(
+                "out", "Unavailable rotational receiver", Position.WR,
+                (Position.WR,), 4200, "HOU", "IND", "IND@HOU",
+                platform_average=5.4, status="OUT",
+            ),
+            Player(
+                "star", "Established lead receiver", Position.WR,
+                (Position.WR,), 10800, "HOU", "IND", "IND@HOU",
+                platform_average=17.0,
+            ),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, players, "test"
+        )
+        projection = Projection(
+            "Established lead receiver", "HOU", 18.0,
+            platform_id="star", floor=10.0, ceiling=30.0,
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate,
+            (projection,),
+            (PlayerContext("star", 1, None, None, True),),
+        )
+
+        self.assertEqual(adjusted, (projection,))
+        self.assertEqual(audit, ())
+
+    def test_does_not_reapply_long_term_ir_vacancy_each_week(self) -> None:
+        players = (
+            Player(
+                "ir", "Long-term injured receiver", Position.WR,
+                (Position.WR,), 200, "HOU", "IND", "IND@HOU",
+                platform_average=10.0, status="IR",
+            ),
+            Player(
+                "slot", "Current slot starter", Position.WR,
+                (Position.WR,), 6200, "HOU", "IND", "IND@HOU",
+                platform_average=9.1,
+            ),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, players, "test"
+        )
+        projection = Projection(
+            "Current slot starter", "HOU", 12.3, platform_id="slot"
+        )
+
+        adjusted, audit = apply_current_role_adjustments(
+            slate,
+            (projection,),
+            (PlayerContext("slot", 1, None, None, True),),
+        )
+
+        self.assertEqual(adjusted, (projection,))
+        self.assertEqual(audit, ())
 
     def test_promoted_receiver_gets_role_aware_upside_range(self) -> None:
         players = (
@@ -531,7 +703,7 @@ class CurrentRoleAdjustmentTests(unittest.TestCase):
             Player(
                 "out", "Unavailable receiver", Position.WR, (Position.WR,),
                 7600, "NE", "CHI", "NE@CHI", platform_average=9.7,
-                status="IR",
+                status="OUT",
             ),
             Player(
                 "wr2", "Established WR2", Position.WR, (Position.WR,),

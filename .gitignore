@@ -1,7 +1,8 @@
 data/cache/
 data/runs/
 data/submissions/
-data/calibration/
+data/calibration/*
+!data/calibration/nfl-classic-season.json
 __pycache__/
 *.py[cod]
 .pytest_cache/

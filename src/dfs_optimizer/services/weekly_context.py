@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from dfs_optimizer.data_sources.nfl_news import NFLNewsCandidate
 from dfs_optimizer.data_sources.nfl_props import NFL_TEAM_NAMES
 from dfs_optimizer.data_sources.nfl_weather import fetch_nws_hourly_forecast
-from dfs_optimizer.models import Slate
+from dfs_optimizer.models import Position, Slate
 from .player_context import PlayerContext
 
 
@@ -83,6 +83,7 @@ class PracticeTrajectory:
 
 
 AUTOMATIC_NEWS_NOTE_PREFIX = "Automatic first-party news signal"
+AUTOMATIC_COMPETITION_NOTE_PREFIX = "Automatic roster-competition signal"
 
 
 def infer_high_confidence_news_signals(
@@ -127,6 +128,81 @@ def infer_high_confidence_news_signals(
     return tuple(inferred)
 
 
+def infer_roster_competition_signals(
+    slate: Slate,
+    candidates: tuple[NFLNewsCandidate, ...],
+    contexts: tuple[PlayerContext, ...] = (),
+) -> tuple[CoachSignal, ...]:
+    """Flag bounded role uncertainty created by a documented roster addition."""
+    addition = re.compile(
+        r"\b(acquir(?:e|ed|es|ing)|traded to|newly signed|joins?|debut)\b",
+        re.I,
+    )
+    trusted_publishers = {
+        "nfl com", "nfl", "espn", "associated press", "ap news",
+        "sports illustrated", "the athletic", "the new york times",
+        "yahoo sports", "cbs sports", "fox sports", "nbc sports",
+    }
+    players_by_name = {
+        _normalized_name(player.name): player for player in slate.players
+    }
+    context_by_id = {item.platform_id: item for item in contexts}
+    output = []
+    seen = set()
+    for item in candidates:
+        if not addition.search(item.title):
+            continue
+        source = _normalized_name(item.source)
+        if source not in trusted_publishers and not _is_first_party_news_source(item):
+            continue
+        matched = {
+            players_by_name[_normalized_name(name)]
+            for name in item.matched_players
+            if _normalized_name(name) in players_by_name
+            and players_by_name[_normalized_name(name)].primary_position
+            in {Position.RB, Position.WR, Position.TE}
+        }
+        if len(matched) != 1:
+            continue
+        newcomer = next(iter(matched))
+        competitors = []
+        for player in slate.players:
+            context = context_by_id.get(player.platform_id)
+            if (
+                player.platform_id == newcomer.platform_id
+                or player.team != newcomer.team
+                or player.primary_position != newcomer.primary_position
+                or player.salary < newcomer.salary * .65
+                or player.salary > newcomer.salary * 1.50
+                or (context is not None and context.active is False)
+                or (context is not None and (context.depth_chart_position or 1) > 2)
+            ):
+                continue
+            competitors.append(player)
+        for player in sorted(
+            competitors,
+            key=lambda value: abs(value.salary - newcomer.salary),
+        )[:2]:
+            key = (player.team, player.platform_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            output.append(CoachSignal(
+                player=player.name,
+                team=player.team,
+                signal="competition",
+                confidence="high",
+                published_at=item.published_at,
+                source_url=item.url,
+                note=(
+                    f"{AUTOMATIC_COMPETITION_NOTE_PREFIX}: recent "
+                    f"{newcomer.primary_position.value} addition {newcomer.name} "
+                    f"creates same-position opportunity uncertainty · {item.title}"
+                ),
+            ))
+    return tuple(output)
+
+
 def apply_inferred_news_signals_to_player_context(
     slate: Slate,
     contexts: tuple[PlayerContext, ...],
@@ -135,7 +211,9 @@ def apply_inferred_news_signals_to_player_context(
     """Replace stale automatic news roles while preserving human overrides."""
     cleared = tuple(
         replace(item, expected_role=None, role_note=None)
-        if (item.role_note or "").startswith(AUTOMATIC_NEWS_NOTE_PREFIX)
+        if (item.role_note or "").startswith(
+            (AUTOMATIC_NEWS_NOTE_PREFIX, AUTOMATIC_COMPETITION_NOTE_PREFIX)
+        )
         else item
         for item in contexts
     )
@@ -490,6 +568,7 @@ def apply_coach_signals_to_player_context(
             "expanded": "expanded", "normal": "normal",
             "committee": "committee", "limited": "limited",
             "returning": "returning", "uncertain": "uncertain",
+            "competition": "competition",
         }[signal.signal]
         attribution = " · ".join(filter(None, (
             signal.note,

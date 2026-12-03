@@ -37,6 +37,8 @@ class WRCornerMatchup:
     matchup_fantasy_rate_delta: float
     projected_shadow: bool
     source: str = "ESPN WR/CB Matchup Cheatsheet"
+    receiver_routes_run: int | None = None
+    receiver_targets_per_route: float | None = None
 
 
 ROW_PATTERN = re.compile(
@@ -130,6 +132,8 @@ def parse_wr_cb_matchups_text(text: str) -> tuple[WRCornerMatchup, ...]:
             matchup_target_rate_delta=int(values["match_target"]) / 100,
             matchup_fantasy_rate_delta=float(values["match_fantasy"]),
             projected_shadow=bool(values["shadow"]),
+            receiver_routes_run=int(values["routes"]),
+            receiver_targets_per_route=int(values["target_rate"]) / 100,
         ))
     return tuple(parsed)
 

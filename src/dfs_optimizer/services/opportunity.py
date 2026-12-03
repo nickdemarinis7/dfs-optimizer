@@ -130,6 +130,9 @@ def apply_opportunity_risk(
         elif expected_role == "limited":
             score -= 30
             reasons.append("confirmed limited or backup pre-lock role")
+        elif expected_role == "competition":
+            score -= 6
+            reasons.append("recent same-position roster addition adds role uncertainty")
         if status in unavailable or (context is not None and context.active is False):
             score = 0
             reasons.append("currently unavailable")
@@ -157,7 +160,7 @@ def apply_opportunity_risk(
             elif player.primary_position == Position.QB and depth >= 2 and leader_confirmed:
                 score -= 35
                 reasons.append(f"QB{depth} on current depth chart")
-            elif depth == 1:
+            elif depth == 1 and (stability is None or stability >= .50):
                 score += 8
                 reasons.append("listed first on current depth chart")
         if player_id in verified_ids:
@@ -206,13 +209,24 @@ def apply_opportunity_risk(
             adjusted_bust = max(bust or 0, .65)
         elif tier == "Watch":
             adjusted_bust = max(bust or 0, .45)
+        sharp_decline = "sharp recent usage or snap-share decline" in reasons
+        meaningful_decline = "meaningful recent opportunity decline" in reasons
+        upper_multiplier = (
+            .85 if sharp_decline
+            else .92 if meaningful_decline
+            else .90 if tier == "Fragile"
+            else 1.0
+        )
         adjusted_p90 = lower(
-            projection.p90, .90 if tier == "Fragile" else 1.0,
+            projection.p90, upper_multiplier,
             at_least_median=True,
         )
         adjusted_p75 = lower(
             projection.p75,
-            .95 if tier in {"Fragile", "Watch"} else 1.0,
+            .85 if sharp_decline
+            else .92 if meaningful_decline
+            else .95 if tier in {"Fragile", "Watch"}
+            else 1.0,
             at_least_median=True,
         )
         if adjusted_p75 is not None and adjusted_p90 is not None:
@@ -228,9 +242,34 @@ def apply_opportunity_risk(
             ),
             p75=adjusted_p75,
             p90=adjusted_p90,
-            ceiling=lower(projection.ceiling, .90 if tier == "Fragile" else 1.0, at_least_median=True),
+            ceiling=lower(
+                projection.ceiling, upper_multiplier, at_least_median=True
+            ),
             bust_probability=adjusted_bust,
         )
+        if slate.sport.value == "cfb" and updated.projected_points > 0:
+            # CFB samples are short and volatile. A recent high outcome can
+            # otherwise make the forecast median equal its p90, while a role
+            # penalty can collapse the upper range back to the median. That
+            # produces false certainty in portfolio simulation. Preserve a
+            # modest, ordered distribution even when empirical quantiles are
+            # compressed; current-role risk remains represented by the lower
+            # floor and elevated bust probability above.
+            median = updated.projected_points
+            p25 = min(updated.p25 or median, median * .90)
+            p10 = min(updated.p10 or p25, p25, median * .65)
+            p75 = max(updated.p75 or median, median * 1.05)
+            p90 = max(updated.p90 or median, p75, median * 1.15)
+            updated = replace(
+                updated,
+                floor=min(updated.floor, median * .90)
+                if updated.floor is not None else None,
+                p10=p10,
+                p25=p25,
+                p75=p75,
+                p90=p90,
+                ceiling=max(updated.ceiling or median, p90),
+            )
         output.append(updated)
         assessments.append(OpportunityAssessment(
             player_id, player.name, score, tier,

@@ -1,0 +1,5 @@
+game_id,team,player,source_run_id,observed_at_utc,archived_unavailable_backs,archived_fantasy_point_multiplier,pregame_carry_role,pregame_passing_down_role,source_weekly_carries,source_weekly_targets,actual_carries,actual_targets,backfield_carries,backfield_targets
+2026_07_PIT_NO,NO,Kendre Miller,20261025T132216Z-fanduel-single_game-a6b4b1,2026-10-25T13:22:16.713753+00:00,Travis Etienne Jr. (IR); Ty Chandler (IR),1.10,,,4;6;10;20,3;3;0;2,8,5,14,12
+2026_10_NE_DET,NE,Rhamondre Stevenson,20261115T142008Z-fanduel-single_game-f0c149,2026-11-15T14:20:08.451400+00:00,TreVeyon Henderson (IR); Myles Montgomery (IR),1.10,,,13;14;6;19;6,3;0;5;3;4,6,1,17,5
+2026_11_IND_HOU,HOU,David Montgomery,20261120T004321Z-fanduel-single_game-1c175e,2026-11-20T00:43:21.013345+00:00,British Brooks (IR),1.449781,,,,,26,4,31,6
+2026_12_KC_BUF,KC,Emmett Johnson,20261127T003235Z-fanduel-single_game-e947f6,2026-11-27T00:32:35.197576+00:00,Kenneth Walker III (OUT); Brashard Smith (IR),1.05,,,0;1;6;22;23,3;5;0;7;4,17,4,17,4

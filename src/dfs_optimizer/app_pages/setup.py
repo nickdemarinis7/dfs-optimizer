@@ -11,6 +11,10 @@ from dfs_optimizer.data_sources.cfb import download_cfb_player_stats
 from dfs_optimizer.data_sources.cfb_depth_charts import fetch_cfb_depth_charts
 from dfs_optimizer.data_sources.cfb_odds import fetch_cfb_consensus_lines
 from dfs_optimizer.data_sources.cfb_game_context import fetch_cfb_game_context
+from dfs_optimizer.data_sources.cfb_usage import (
+    cfb_player_usage_snapshot,
+    fetch_cfb_player_usage,
+)
 from dfs_optimizer.data_sources.nfl_news import (
     fetch_cfb_news_candidates,
     nfl_news_snapshot,
@@ -21,7 +25,7 @@ from dfs_optimizer.app_ui import (
     compact_file_uploader,
     feature_strip,
     hero,
-    journey_strip,
+    loading_state,
     optional_label,
     page_kicker,
     section_intro,
@@ -31,6 +35,7 @@ from dfs_optimizer.projections import build_platform_average_projections
 from dfs_optimizer.models import Sport
 try:
     from dfs_optimizer.services.projections import (
+        add_verified_active_projection_fallbacks,
         build_historical_projections,
         download_historical_data,
         historical_data_coverage,
@@ -47,6 +52,9 @@ except ImportError:
         import_module("dfs_optimizer.services.projections")
     )
     build_historical_projections = _projection_services.build_historical_projections
+    add_verified_active_projection_fallbacks = (
+        _projection_services.add_verified_active_projection_fallbacks
+    )
     download_historical_data = _projection_services.download_historical_data
     historical_data_coverage = _projection_services.historical_data_coverage
     historical_data_paths = _projection_services.historical_data_paths
@@ -65,6 +73,7 @@ from dfs_optimizer.services.weekly_context import (
     append_weekly_snapshot_history,
     build_weekly_context,
     infer_high_confidence_news_signals,
+    infer_roster_competition_signals,
     weekly_context_snapshot,
 )
 from dfs_optimizer.services.cfb_projections import (
@@ -82,10 +91,11 @@ from dfs_optimizer.services.cfb_weekly_context import (
     apply_cfb_weekly_context,
     cfb_weekly_context_snapshot,
 )
+from dfs_optimizer.services.cfb_usage import apply_cfb_player_usage
 from dfs_optimizer.services.slates import infer_slate_period, load_uploaded_salary_file
 
 
-FORECAST_MODEL_VERSION = "recent-role-recovery-v10"
+FORECAST_MODEL_VERSION = "active-coverage-v13"
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -105,7 +115,7 @@ def _context_with_final_status(items):
 
 
 def _player_context_source() -> str:
-    source = "Sleeper + nflverse depth and injury data"
+    source = "Sleeper + nflverse + Ourlads + ESPN final game status"
     if st.session_state.get("final_status_context"):
         source += " + uploaded final active/inactive report"
     return source
@@ -121,6 +131,11 @@ def _cfb_forecast(
 @st.cache_data(ttl=15 * 60, max_entries=2, show_spinner=False)
 def _current_cfb_odds(api_key: str):
     return fetch_cfb_consensus_lines(api_key)
+
+
+@st.cache_data(ttl=6 * 3600, max_entries=4, show_spinner=False)
+def _current_cfb_usage(api_key: str, season: int):
+    return fetch_cfb_player_usage(api_key, season)
 
 
 CFB_DEPTH_CACHE_VERSION = "ourlads-reserves-v2"
@@ -148,7 +163,10 @@ def _current_cfb_news(slate, team_names: tuple[tuple[str, str], ...]):
 
 def _apply_cfb_news_context(slate, team_names, contexts):
     candidates = _current_cfb_news(slate, tuple(sorted(team_names.items())))
-    signals = infer_high_confidence_news_signals(candidates)
+    signals = (
+        *infer_high_confidence_news_signals(candidates),
+        *infer_roster_competition_signals(slate, candidates, tuple(contexts)),
+    )
     updated = apply_inferred_news_signals_to_player_context(
         slate, tuple(contexts), signals
     )
@@ -165,6 +183,15 @@ def _odds_api_key() -> str:
         return value
     try:
         return str(st.secrets.get("THE_ODDS_API_KEY", ""))
+    except FileNotFoundError:
+        return ""
+
+
+def _cfbd_api_key() -> str:
+    if value := os.environ.get("CFBD_API_KEY"):
+        return value
+    try:
+        return str(st.secrets.get("CFBD_API_KEY", ""))
     except FileNotFoundError:
         return ""
 
@@ -197,23 +224,27 @@ source_name = st.session_state.get("source_name")
 salary_content = st.session_state.get("salary_content")
 
 if slate is None:
-    hero("Build lineups with a reason.", "Upload one official salary file. Lineup Studio will identify the slate, build role-aware projections, and guide you to a contest-ready portfolio.")
-    feature_strip("NFL + CFB", "DraftKings + FanDuel", "Classic + Showdown")
-    journey_strip(
-        "Upload the official slate",
-        "Review projections and roles",
-        "Generate, verify, and export",
+    hero(
+        "Build smarter lineups from the full slate.",
+        "Upload the official salary file. Lineup Studio automatically turns weekly context into a focused, contest-ready portfolio.",
     )
-    action_guide(
-        1,
-        "Upload a salary CSV",
-        "Download the player list from DraftKings or FanDuel, then choose that file below. Nothing else is needed yet.",
+    feature_strip(
+        "Injuries and roles applied",
+        "Weather and odds included",
+        "Ownership-aware builds",
     )
-    upload = st.file_uploader(
-        "Choose a DraftKings or FanDuel salary CSV",
-        type="csv",
-        key="salary-upload",
-    )
+    with st.container(border=True, key="landing-upload-card"):
+        section_intro(
+            "Start with your salary file",
+            "Choose the official player-list CSV from DraftKings or FanDuel. The slate, platform, and contest format are detected automatically.",
+            icon=":material/upload_file:",
+        )
+        upload = st.file_uploader(
+            "Choose a DraftKings or FanDuel salary CSV",
+            type="csv",
+            key="salary-upload",
+            label_visibility="collapsed",
+        )
     if upload:
         try:
             salary_content = upload.getvalue()
@@ -228,7 +259,6 @@ if slate is None:
             st.session_state["salary_loaded_at"] = datetime.now(timezone.utc)
             st.rerun()
 
-    st.caption("After upload, we’ll confirm the slate and show one clear next step. Saved portfolios are available from Runs above.")
     st.stop()
 
 apply_platform_theme(slate.platform)
@@ -259,6 +289,7 @@ if st.button("Change salary file", icon=":material/swap_horiz:"):
         "lineups",
         "cfb_game_environments", "cfb_lines_hash", "cfb_lines_name", "cfb_target_week",
         "cfb_odds_warning",
+        "cfb_usage_adjustments", "cfb_usage_snapshot", "cfb_usage_warning",
         "cfb_lines_content", "projection_input_snapshot",
         "projection_input_snapshot_name", "cfb_player_context_hash",
         "cfb_focused_context_hash", "cfb_player_context_key",
@@ -283,6 +314,7 @@ action_guide(
 
 if slate.sport == Sport.CFB:
     season = infer_cfb_season(slate) or date.today().year
+    cfbd_api_key = _cfbd_api_key()
     with st.container(border=True):
         section_intro(
             "College football forecast",
@@ -327,6 +359,13 @@ if slate.sport == Sport.CFB:
             "Players without verified current-season usage are removed unless "
             "you explicitly verify a new starter and provide a projection."
         )
+        if cfbd_api_key:
+            st.caption("CFBD season usage is connected and applied automatically.")
+        else:
+            st.caption(
+                "Add CFBD_API_KEY to Streamlit secrets to cross-check current "
+                "rushing and passing-game roles automatically."
+            )
     with st.container(border=True):
         section_intro(
             "Betting context",
@@ -481,6 +520,29 @@ if slate.sport == Sport.CFB:
                         "Current college weather was unavailable; no weather "
                         "adjustment was applied."
                     )
+                if cfbd_api_key:
+                    status.write("Cross-checking season-to-date player usage")
+                    try:
+                        usage_rows = _current_cfb_usage(cfbd_api_key, season)
+                        projections, usage_adjustments = apply_cfb_player_usage(
+                            slate, projections, usage_rows, team_names
+                        )
+                        st.session_state["cfb_usage_adjustments"] = usage_adjustments
+                        st.session_state["cfb_usage_snapshot"] = (
+                            cfb_player_usage_snapshot(usage_rows)
+                        )
+                        st.session_state["cfb_usage_warning"] = None
+                    except (OSError, ValueError) as exc:
+                        st.session_state["cfb_usage_adjustments"] = ()
+                        st.session_state.pop("cfb_usage_snapshot", None)
+                        st.session_state["cfb_usage_warning"] = (
+                            f"CFBD usage context was unavailable ({exc}); the "
+                            "existing history and depth safeguards remain active."
+                        )
+                else:
+                    st.session_state["cfb_usage_adjustments"] = ()
+                    st.session_state.pop("cfb_usage_snapshot", None)
+                    st.session_state["cfb_usage_warning"] = None
                 st.session_state["cfb_odds_warning"] = automatic_warning
                 status.update(
                     label="College projections ready",
@@ -631,6 +693,24 @@ if slate.sport == Sport.CFB:
                     "Current college weather was unavailable; no weather "
                     "adjustment was applied."
                 )
+            if cfbd_api_key:
+                try:
+                    usage_rows = _current_cfb_usage(cfbd_api_key, season)
+                    fallback, usage_adjustments = apply_cfb_player_usage(
+                        slate, fallback, usage_rows, team_names
+                    )
+                    st.session_state["cfb_usage_adjustments"] = usage_adjustments
+                    st.session_state["cfb_usage_snapshot"] = (
+                        cfb_player_usage_snapshot(usage_rows)
+                    )
+                    st.session_state["cfb_usage_warning"] = None
+                except (OSError, ValueError) as exc:
+                    st.session_state["cfb_usage_adjustments"] = ()
+                    st.session_state.pop("cfb_usage_snapshot", None)
+                    st.session_state["cfb_usage_warning"] = (
+                        f"CFBD usage context was unavailable ({exc}); the fallback "
+                        "was built without it."
+                    )
             fallback_key = (
                 "cfb-platform-average-v5", hash(slate), target_week, lines_hash
             )
@@ -740,40 +820,65 @@ else:
         "Build projections and review players", type="primary", icon=":material/arrow_forward:",
         disabled=not ready, width="stretch",
     ):
+        loading_slot = st.empty()
         try:
-            with st.status("Building projections…", expanded=True) as status:
-                if refresh or paths.missing:
-                    status.write("Downloading historical inputs")
-                    download_historical_data(season, cache_dir)
-                    _forecast.clear()
-                projections = _forecast(
-                    slate, season, week, cache_dir, FORECAST_MODEL_VERSION
+            loading_state(
+                loading_slot,
+                "Preparing projection inputs",
+                "Checking the latest historical and weekly data.",
+                step=1,
+            )
+            if refresh or paths.missing:
+                download_historical_data(season, cache_dir)
+                _forecast.clear()
+            loading_state(
+                loading_slot,
+                "Building player projections",
+                "Modeling recent performance, workload, and matchup context.",
+                step=2,
+            )
+            projections = _forecast(
+                slate, season, week, cache_dir, FORECAST_MODEL_VERSION
+            )
+            base_projections = projections
+            loading_state(
+                loading_slot,
+                "Checking player availability",
+                "Matching current injuries, depth charts, and active roles.",
+                step=3,
+            )
+            try:
+                st.session_state["player_context_attempted"] = True
+                player_context = _context_with_final_status(
+                    _current_player_context(slate, cache_dir)
                 )
-                base_projections = projections
-                status.write("Checking current injuries and depth charts")
-                try:
-                    st.session_state["player_context_attempted"] = True
-                    player_context = _context_with_final_status(
-                        _current_player_context(slate, cache_dir)
-                    )
-                    st.session_state["player_context"] = player_context
-                    st.session_state["player_context_source"] = _player_context_source()
-                    st.session_state["player_context_error"] = None
-                    st.session_state["player_context_built_at"] = datetime.now(timezone.utc)
-                except (OSError, ValueError) as exc:
-                    st.session_state["player_context"] = ()
-                    st.session_state["player_context_error"] = str(exc)
-                projections, role_adjustments = apply_current_role_adjustments(
-                    slate,
-                    base_projections,
-                    tuple(st.session_state.get("player_context", ())),
-                )
-                status.write("Building weekly rest, travel, weather, and injury briefing")
-                _store_weekly_context(slate, season, week, cache_dir)
-                coverage = historical_data_coverage(
-                    historical_data_paths(season, cache_dir), season
-                )
-                status.update(label="Projections ready", state="complete", expanded=False)
+                st.session_state["player_context"] = player_context
+                st.session_state["player_context_source"] = _player_context_source()
+                st.session_state["player_context_error"] = None
+                st.session_state["player_context_built_at"] = datetime.now(timezone.utc)
+            except (OSError, ValueError) as exc:
+                st.session_state["player_context"] = ()
+                st.session_state["player_context_error"] = str(exc)
+            base_projections = add_verified_active_projection_fallbacks(
+                slate,
+                base_projections,
+                tuple(st.session_state.get("player_context", ())),
+            )
+            projections, role_adjustments = apply_current_role_adjustments(
+                slate,
+                base_projections,
+                tuple(st.session_state.get("player_context", ())),
+            )
+            loading_state(
+                loading_slot,
+                "Finishing the slate briefing",
+                "Applying rest, travel, weather, and injury context.",
+                step=4,
+            )
+            _store_weekly_context(slate, season, week, cache_dir)
+            coverage = historical_data_coverage(
+                historical_data_paths(season, cache_dir), season
+            )
             st.session_state["base_projections"] = base_projections
             st.session_state["projections"] = projections
             st.session_state["role_adjustments"] = role_adjustments
@@ -793,6 +898,7 @@ else:
             )
             st.switch_page("app_pages/build.py")
         except (OSError, ValueError) as exc:
+            loading_slot.empty()
             st.error(f"Could not build projections: {exc}")
 
 projections = st.session_state.get("projections", ()) if st.session_state.get("projection_key") == projection_key else ()

@@ -13,6 +13,34 @@ from dfs_optimizer.services.slates import load_uploaded_salary_file
 
 
 class StreamlitAppTests(unittest.TestCase):
+    def test_partial_cfb_portfolio_can_be_reviewed_and_downloaded(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        salary_file = root / "samples" / "cfb" / "DKSalaries (5).csv"
+        slate = load_uploaded_salary_file(salary_file.name, salary_file.read_bytes())
+        projections = build_platform_average_projections(slate)
+        lineup = optimize_classic_lineup(slate, match_projections(slate, projections))
+        app = AppTest.from_file(self._entrypoint(), default_timeout=10).run()
+        app.session_state["slate"] = slate
+        app.session_state["projections"] = projections
+        app.session_state["lineups"] = (lineup,)
+        app.session_state["lineup_settings"] = {
+            "lineups": 3,
+            "generated_lineups": 1,
+            "cfb_final_status_confirmed_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        app.switch_page("app_pages/results.py").run(timeout=10)
+
+        self.assertFalse(app.exception)
+        self.assertTrue(any(
+            message.value.startswith("Built 1 of 3 requested lineups")
+            for message in app.warning
+        ))
+        self.assertTrue(any(
+            button.label == "Download lineup CSV"
+            for button in app.get("download_button")
+        ))
+
     @staticmethod
     def _entrypoint() -> Path:
         return (

@@ -9,7 +9,10 @@ from dfs_optimizer.projections import forecast_from_nflverse
 from dfs_optimizer.projections.historical import (
     _normalize,
     _role_trend_factor,
+    _combine_role_trends,
     _snap_role_trend_factor,
+    _team_opportunity_totals,
+    _team_share_role_trend_factor,
 )
 
 
@@ -17,6 +20,42 @@ class HistoricalForecastTests(unittest.TestCase):
     def test_name_normalization_ignores_generational_suffixes(self) -> None:
         self.assertEqual(_normalize("James Cook III"), _normalize("James Cook"))
         self.assertEqual(_normalize("Anthony Richardson Sr."), _normalize("Anthony Richardson"))
+
+    def test_matches_known_salary_name_alias_to_historical_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            players = root / "players.csv"
+            teams = root / "teams.csv"
+            games = root / "games.csv"
+            players.write_text(
+                "season,week,season_type,player_display_name,position,targets,receptions,receiving_yards\n"
+                "2026,1,REG,Marquise Brown,WR,6,4,60\n",
+                encoding="utf-8",
+            )
+            teams.write_text(
+                "season,week,season_type,game_id,team\n2026,1,REG,g1,KC\n",
+                encoding="utf-8",
+            )
+            games.write_text(
+                "game_id,home_team,away_team,home_score,away_score\n",
+                encoding="utf-8",
+            )
+            slate = Slate(
+                Platform.DRAFTKINGS,
+                ContestFormat.SINGLE_GAME,
+                (Player(
+                    "wr", "Hollywood Brown", Position.WR,
+                    (Position.WR, Position.FLEX), 5000, "KC", "DEN", "KC@DEN",
+                ),),
+                "test.csv",
+            )
+
+            offense, _ = forecast_from_nflverse(
+                slate, (players,), (teams,), games, 2026, 2
+            )
+
+            self.assertEqual(len(offense), 1)
+            self.assertEqual(offense[0].name, "Hollywood Brown")
 
     def test_weights_recent_games_and_excludes_target_week(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -160,6 +199,59 @@ class HistoricalForecastTests(unittest.TestCase):
         self.assertAlmostEqual(_role_trend_factor(Position.RB, declining), 0.375)
         self.assertEqual(_role_trend_factor(Position.WR, injury_absence), 1.0)
 
+    def test_team_share_detects_role_loss_hidden_by_stable_raw_targets(self) -> None:
+        rows = [
+            {"season": "2026", "week": "4", "team": "AAA", "position": "WR", "targets": "6", "target_share": ".15"},
+            {"season": "2026", "week": "3", "team": "AAA", "position": "WR", "targets": "6", "target_share": ".15"},
+            {"season": "2026", "week": "2", "team": "AAA", "position": "WR", "targets": "6", "target_share": ".30"},
+            {"season": "2026", "week": "1", "team": "AAA", "position": "WR", "targets": "6", "target_share": ".30"},
+        ]
+
+        factor = _team_share_role_trend_factor(
+            Position.WR,
+            rows,
+            _team_opportunity_totals(rows),
+            "AAA",
+        )
+
+        self.assertAlmostEqual(factor, .50)
+
+    def test_team_share_does_not_penalize_stable_role_in_slower_games(self) -> None:
+        # Raw targets fell from eight to four, but the receiver retained the
+        # same 25% share of a lower-volume offense.
+        current_games = [
+            {"season": "2026", "week": "4", "team": "AAA", "targets": "4", "target_share": ".25"},
+            {"season": "2026", "week": "3", "team": "AAA", "targets": "4", "target_share": ".25"},
+            {"season": "2026", "week": "2", "team": "AAA", "targets": "8", "target_share": ".25"},
+            {"season": "2026", "week": "1", "team": "AAA", "targets": "8", "target_share": ".25"},
+        ]
+
+        factor = _team_share_role_trend_factor(
+            Position.WR, current_games, {}, "AAA"
+        )
+
+        self.assertEqual(factor, 1.0)
+
+    def test_running_back_share_combines_carries_and_targets(self) -> None:
+        rows = []
+        for week, lead_carries, lead_targets in (
+            (1, 10, 2), (2, 10, 2), (3, 18, 4), (4, 18, 4)
+        ):
+            rows.extend((
+                {"season": "2026", "week": str(week), "team": "AAA", "position": "RB", "carries": str(lead_carries), "targets": str(lead_targets)},
+                {"season": "2026", "week": str(week), "team": "AAA", "position": "RB", "carries": str(24 - lead_carries), "targets": str(6 - lead_targets)},
+            ))
+        lead_games = [rows[index] for index in (6, 4, 2, 0)]
+
+        factor = _team_share_role_trend_factor(
+            Position.RB,
+            lead_games,
+            _team_opportunity_totals(rows),
+            "AAA",
+        )
+
+        self.assertEqual(factor, 1.15)
+
     def test_missed_games_with_no_snaps_do_not_crush_returning_qb_forecast(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -213,6 +305,22 @@ class HistoricalForecastTests(unittest.TestCase):
 
             self.assertEqual(len(offense), 1)
             self.assertGreater(offense[0].stats.passing_yards, 200)
+            no_snap_feed, _ = forecast_from_nflverse(slate, (players,), (teams,), games, 2026, 5)
+            self.assertEqual(no_snap_feed, offense)
+
+            with snaps.open("a", encoding="utf-8") as handle:
+                handle.write("2026,3,REG,Returning Quarterback,AAA,0.0\n")
+            zero_snap_row, _ = forecast_from_nflverse(
+                slate, (players,), (teams,), games, 2026, 5, snap_files=(snaps,),
+            )
+            self.assertEqual(zero_snap_row, offense)
+
+            with snaps.open("a", encoding="utf-8") as handle:
+                handle.write("2026,2,REG,Returning Quarterback,AAA,0.5\n")
+            played_without_stats, _ = forecast_from_nflverse(
+                slate, (players,), (teams,), games, 2026, 5, snap_files=(snaps,),
+            )
+            self.assertLess(played_without_stats[0].stats.passing_yards, offense[0].stats.passing_yards)
 
     def test_mayer_style_spot_starts_do_not_survive_role_loss(self) -> None:
         current_games = [
@@ -240,6 +348,16 @@ class HistoricalForecastTests(unittest.TestCase):
 
         self.assertLess(_snap_role_trend_factor(role_loss), .30)
         self.assertEqual(_snap_role_trend_factor(injury_absence), 1.0)
+
+    def test_severe_receiver_cut_needs_matching_snap_evidence_to_soften(self):
+        games = [{"season": "2026", "week": str(week)} for week in (11, 10, 9)]
+        steady = [dict(game, offense_pct=share) for game, share in zip(
+            games, ("0.79", "0.66", "0.80")
+        )]
+        self.assertEqual(_combine_role_trends(Position.WR, .53, .90, games, steady), .75)
+        self.assertEqual(_combine_role_trends(Position.WR, .53, .45, games, steady), .45)
+        self.assertEqual(_combine_role_trends(Position.WR, .53, 1, games, steady[1:]), .53)
+        self.assertEqual(_combine_role_trends(Position.RB, .53, .90, games, steady), .53)
 
 
 if __name__ == "__main__":

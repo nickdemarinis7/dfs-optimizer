@@ -17,6 +17,10 @@ from dfs_optimizer.data_sources.nfl_depth_charts import (
     NFLDepthChartEntry,
     load_nfl_receiver_depth_charts,
 )
+from dfs_optimizer.data_sources.nfl_inactives import (
+    NFLFinalStatusReport,
+    fetch_nfl_final_status_report,
+)
 from dfs_optimizer.models import Position, Slate
 
 
@@ -131,7 +135,66 @@ def fetch_player_context(
         )
     except (OSError, ValueError):
         return combined
-    return merge_player_context_sources(combined, nflverse_context)
+    combined = merge_player_context_sources(combined, nflverse_context)
+    try:
+        return refresh_final_nfl_status_context(slate, combined)
+    except (OSError, ValueError, KeyError):
+        return combined
+
+
+def refresh_final_nfl_status_context(
+    slate: Slate,
+    contexts: tuple[PlayerContext, ...],
+) -> tuple[PlayerContext, ...]:
+    """Apply ESPN's published game-day inactive list when it is final."""
+    report = fetch_nfl_final_status_report(slate)
+    return apply_nfl_final_status_report(slate, contexts, report)
+
+
+def apply_nfl_final_status_report(
+    slate: Slate,
+    contexts: tuple[PlayerContext, ...],
+    report: NFLFinalStatusReport,
+) -> tuple[PlayerContext, ...]:
+    if not report.finalized_teams:
+        return contexts
+    player_by_key = {
+        (_normalize(player.name), TEAM_ALIASES.get(player.team, player.team)): player
+        for player in slate.players
+    }
+    inactive_keys = {
+        (_normalize(name), TEAM_ALIASES.get(team, team))
+        for name, team in report.inactive_players
+    }
+    current_by_id = {item.platform_id: item for item in contexts}
+    overrides: list[PlayerContext] = []
+    for key in inactive_keys:
+        player = player_by_key.get(key)
+        if player is not None:
+            overrides.append(PlayerContext(
+                player.platform_id, None, "OUT", None, False,
+                injury_reported=True,
+            ))
+    uncertain = {"Q", "QUESTIONABLE", "D", "DOUBTFUL", "GTD"}
+    for key, player in player_by_key.items():
+        team = TEAM_ALIASES.get(player.team, player.team)
+        if team not in report.finalized_teams or key in inactive_keys:
+            continue
+        current = current_by_id.get(player.platform_id)
+        status = (
+            (current.injury_status if current else None) or player.status or ""
+        ).strip().upper()
+        # Never turn a reserve/practice-squad or already unavailable player
+        # active merely because he is absent from the game-day inactive feed.
+        if (
+            status in uncertain
+            and (current is None or current.active is not False)
+        ):
+            overrides.append(PlayerContext(
+                player.platform_id, None, "ACTIVE", None, True,
+                injury_reported=True,
+            ))
+    return apply_final_status_overrides(contexts, tuple(overrides))
 
 
 def merge_player_context_sources(
@@ -380,18 +443,29 @@ def match_ourlads_nfl_receiver_context(
     slate: Slate,
     entries: tuple[NFLDepthChartEntry, ...],
 ) -> tuple[PlayerContext, ...]:
-    """Match Ourlads' LWR/RWR/SWR alignment and within-role depth."""
+    """Match Ourlads receiver alignment and explicit practice-squad status."""
     by_key = {
         (_normalize(item.name), TEAM_ALIASES.get(item.team, item.team)): item
         for item in entries
     }
     contexts = []
     for player in slate.players:
-        if player.primary_position != Position.WR:
-            continue
         team = TEAM_ALIASES.get(player.team, player.team)
         entry = by_key.get((_normalize(player.name), team))
         if entry is None:
+            continue
+        if entry.practice_squad:
+            contexts.append(PlayerContext(
+                platform_id=player.platform_id,
+                depth_chart_position=99,
+                injury_status="PRACTICE SQUAD",
+                practice_participation=None,
+                active=False,
+                expected_role="limited",
+                role_note="Ourlads practice squad",
+            ))
+            continue
+        if player.primary_position != Position.WR:
             continue
         alignment = {"LWR": "LEFT", "RWR": "RIGHT", "SWR": "SLOT"}.get(
             entry.position
@@ -518,10 +592,12 @@ def import_player_context_csv(
                 f"player-context row {row_number} verified projection must be positive"
             )
         expected_role = (_text(row.get("expected_role")) or "").casefold() or None
-        if expected_role not in {None, "expanded", "normal", "committee", "limited"}:
+        if expected_role not in {
+            None, "expanded", "normal", "committee", "limited", "competition",
+        }:
             raise ValueError(
                 f"player-context row {row_number} expected role must be expanded, "
-                "normal, committee, limited, or blank"
+                "normal, committee, limited, competition, or blank"
             )
         contexts.append(PlayerContext(
             platform_id=player.platform_id,

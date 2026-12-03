@@ -8,6 +8,7 @@ from pathlib import Path
 from dfs_optimizer.backtesting import (
     PlayerResult,
     evaluate_projections,
+    import_contest_results_content,
     import_fanduel_results,
     import_player_results_content,
 )
@@ -18,6 +19,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ContestResultTests(unittest.TestCase):
+    def test_imports_results_content_and_normalizes_player_ids(self) -> None:
+        content = (
+            "Rank,EntryId,EntryName,Points,Lineup,,Player,Roster Position,%Drafted,FPTS\n"
+            "1,one,user,20,QB Test Player,,Test Player (1-2),QB,10%,12\n"
+            "2,two,other,18,QB Other Player,,Other Player (1-3),QB,20%,8\n"
+        ).encode()
+
+        results = import_contest_results_content(content, "results.csv")
+
+        self.assertEqual(len(results.entries), 2)
+        self.assertEqual(results.players[0].name, "Test Player")
+        self.assertEqual(results.players[0].fantasy_points, 12)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.results = import_fanduel_results(ROOT / "samples" / "134649-280797705.csv")

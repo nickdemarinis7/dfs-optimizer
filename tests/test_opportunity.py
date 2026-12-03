@@ -2,12 +2,37 @@ from __future__ import annotations
 
 import unittest
 
-from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate
+from dfs_optimizer.models import (
+    ContestFormat, Platform, Player, Position, Projection, Slate, Sport,
+)
 from dfs_optimizer.services.opportunity import apply_opportunity_risk
 from dfs_optimizer.services.player_context import PlayerContext
 
 
 class OpportunityRiskTests(unittest.TestCase):
+    def test_cfb_compressed_range_retains_simulation_uncertainty(self) -> None:
+        player = Player(
+            "wr1", "Compressed Receiver", Position.WR,
+            (Position.WR, Position.FLEX), 7000, "BYU", "KU", "BYU@KU",
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.CLASSIC, (player,), "test", Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 16, platform_id=player.platform_id,
+            floor=16, ceiling=16, p10=16, p25=16, p75=16, p90=16,
+            bust_probability=.2, sample_size=5, opportunity_stability=.9,
+        )
+
+        adjusted, _ = apply_opportunity_risk(
+            slate, (projection,),
+            (PlayerContext("wr1", 1, None, None, True),),
+        )
+
+        self.assertLess(adjusted[0].floor, adjusted[0].projected_points)
+        self.assertGreater(adjusted[0].p75, adjusted[0].projected_points)
+        self.assertGreater(adjusted[0].ceiling, adjusted[0].p75)
+
     def test_fragile_backup_role_widens_downside_without_changing_median(self) -> None:
         starter = Player(
             "te1", "Starter", Position.TE, (Position.TE, Position.FLEX),
@@ -187,6 +212,31 @@ class OpportunityRiskTests(unittest.TestCase):
         self.assertGreaterEqual(adjusted[0].bust_probability, .45)
         self.assertIn("limited practice", " ".join(assessments[0].reasons))
         self.assertIn("no player props", " ".join(assessments[0].reasons))
+
+    def test_depth_one_does_not_restore_sharply_declining_cfb_role(self) -> None:
+        player = Player(
+            "wr1", "Declining Starter", Position.WR,
+            (Position.WR, Position.FLEX), 3900, "WVU", "UH", "UH@WVU",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test", Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 7.4, platform_id=player.platform_id,
+            floor=2, ceiling=17.2, p10=.5, p25=2, p75=11.2, p90=17.2,
+            bust_probability=.45, sample_size=7, opportunity_stability=0,
+        )
+
+        adjusted, assessments = apply_opportunity_risk(
+            slate, (projection,),
+            (PlayerContext("wr1", 1, None, None, True),),
+        )
+
+        self.assertEqual(assessments[0].tier, "Fragile")
+        self.assertNotIn(
+            "listed first", " ".join(assessments[0].reasons)
+        )
+        self.assertLess(adjusted[0].ceiling, projection.ceiling)
 
 
 if __name__ == "__main__":

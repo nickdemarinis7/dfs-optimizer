@@ -6,7 +6,7 @@ import io
 import json
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -19,12 +19,14 @@ from dfs_optimizer.optimization import (
     LineupOptimizationError,
     SingleGameOptimizationSettings,
     generate_classic_3max_portfolio,
+    generate_classic_lineups,
     generate_single_game_3max_portfolio,
     generate_single_game_lineups,
     optimize_classic_lineup,
 )
 from dfs_optimizer.services.player_context import PlayerContext
 from dfs_optimizer.services.opportunity import apply_opportunity_risk
+from dfs_optimizer.services.role_adjustments import preserve_showdown_rb1_ceiling
 from dfs_optimizer.services.risk import (
     suggest_default_excluded_player_ids,
     suggest_max_once_player_ids,
@@ -122,10 +124,23 @@ def _archived_context(slate, settings: dict) -> tuple[PlayerContext, ...]:
     return tuple(contexts)
 
 
-def regenerate_current_portfolio(slate, projections, settings: dict):
+def regenerate_current_portfolio(
+    slate,
+    projections,
+    settings: dict,
+    *,
+    classic_ownership_guard: bool = False,
+    classic_fast_replay: bool = False,
+    showdown_rb1_ceiling_guard: bool = False,
+    showdown_fast_replay: bool = False,
+):
     players = {player.platform_id: player for player in slate.players}
     ids_by_name = {_normalized(player.name): player.platform_id for player in slate.players}
     contexts = _archived_context(slate, settings)
+    if showdown_rb1_ceiling_guard:
+        projections, _ = preserve_showdown_rb1_ceiling(
+            slate, projections, contexts
+        )
     archived_exclusions = frozenset(
         ids_by_name[_normalized(name)]
         for name in settings.get("excluded_players", ())
@@ -164,10 +179,47 @@ def regenerate_current_portfolio(slate, projections, settings: dict):
             minimum_bring_back_ceiling=12,
             unique_primary_stacks=True,
             ownership_penalty=.01,
+            low_owned_threshold=5,
+            maximum_low_owned_players=(2 if classic_ownership_guard else None),
+            minimum_average_projected_ownership=0,
         )
-        return generate_classic_3max_portfolio(
-            slate, matches, classic_settings, candidate_count=8
-        )
+        def build_classic_portfolio(active_settings):
+            if classic_fast_replay:
+                return generate_classic_lineups(
+                    slate,
+                    matches,
+                    3,
+                    minimum_unique_players=3,
+                    settings=active_settings,
+                    maximum_player_exposure=.67,
+                    maximum_qb_exposure=.67,
+                    maximum_dst_exposure=.34,
+                    lineup_ceiling_weights=(.3, .3, .7),
+                )
+            return generate_classic_3max_portfolio(
+                slate, matches, active_settings, candidate_count=8
+            )
+
+        try:
+            portfolio = build_classic_portfolio(classic_settings)
+        except LineupOptimizationError:
+            portfolio = ()
+        if classic_ownership_guard and len(portfolio) != 3:
+            classic_settings = replace(
+                classic_settings,
+                minimum_average_projected_ownership=0,
+            )
+            try:
+                portfolio = build_classic_portfolio(classic_settings)
+            except LineupOptimizationError:
+                portfolio = ()
+        if classic_ownership_guard and len(portfolio) != 3:
+            classic_settings = replace(
+                classic_settings,
+                maximum_low_owned_players=3,
+            )
+            portfolio = build_classic_portfolio(classic_settings)
+        return portfolio
     fragile = frozenset(
         player_id for player_id in limited
         if players[player_id].primary_position in {Position.RB, Position.WR, Position.TE}
@@ -191,6 +243,17 @@ def regenerate_current_portfolio(slate, projections, settings: dict):
         bust_probability_penalty=.5,
         ownership_penalty=.01,
     )
+    if showdown_fast_replay:
+        return generate_single_game_lineups(
+            slate,
+            matches,
+            3,
+            minimum_unique_players=2,
+            maximum_player_exposure=.67,
+            maximum_multiplier_exposure=.34,
+            settings=optimization_settings,
+            lineup_ceiling_weights=(.3, .3, .7),
+        )
     try:
         return generate_single_game_3max_portfolio(
             slate, matches, optimization_settings

@@ -386,7 +386,13 @@ def analyze_winner_strategies(content: bytes, filename: str, slate) -> WinnerStr
     )
 
     bands = []
-    for label, fraction in (("Winner", 0), ("Top 0.1%", .001), ("Top 1%", .01), ("Top 5%", .05)):
+    for label, fraction in (
+        ("Winner", 0),
+        ("Top 0.1%", .001),
+        ("Top 1%", .01),
+        ("Top 5%", .05),
+        ("Field", 1.0),
+    ):
         selected_records = [
             record for record in records
             if record["rank"] == winning_rank

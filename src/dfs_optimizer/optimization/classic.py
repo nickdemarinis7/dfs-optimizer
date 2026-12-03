@@ -6,7 +6,7 @@ import math
 from ortools.sat.python import cp_model
 
 from dfs_optimizer.importers import ProjectionMatchResult
-from dfs_optimizer.models import Player, Position, Projection, Slate
+from dfs_optimizer.models import Platform, Player, Position, Projection, Slate, Sport
 from dfs_optimizer.rules import RosterRules, RosterSlot, classic_rules_for
 
 
@@ -18,6 +18,12 @@ class LineupOptimizationError(ValueError):
     """Raised when inputs cannot produce a valid Classic lineup."""
 
 
+class FragilePlayerConstraintsError(LineupOptimizationError):
+    """A roster exists when the fragile-player filters are lifted."""
+
+    fragile_filters_blocked_roster = True
+
+
 @dataclass(frozen=True, slots=True)
 class ClassicOptimizationSettings:
     locked_player_ids: frozenset[str] = frozenset()
@@ -26,14 +32,19 @@ class ClassicOptimizationSettings:
     player_exposure_limits: tuple[tuple[str, float], ...] = ()
     fragile_player_ids: frozenset[str] = frozenset()
     maximum_fragile_players: int | None = None
+    minimum_fragile_player_ceiling: float = 0.0
     secondary_role_player_ids: frozenset[str] = frozenset()
     maximum_secondary_role_players: int | None = None
     secondary_role_upside_exception_ratio: float = .95
     qb_stack_size: int = 0
+    stack_each_quarterback: bool = True
     require_opponent_bring_back: bool = False
     avoid_dst_opponents: bool = True
     ceiling_weight: float = 0.0
     ownership_penalty: float = 0.0
+    low_owned_threshold: float = 5.0
+    maximum_low_owned_players: int | None = None
+    minimum_average_projected_ownership: float = 0.0
     minimum_bring_back_projection: float = 0.0
     minimum_stack_projection: float = 0.0
     minimum_stack_ceiling: float = 0.0
@@ -51,6 +62,8 @@ class ClassicOptimizationSettings:
     second_tight_end_maximum_bust_probability: float = 1.0
     require_bring_back_for_four_player_team: bool = False
     avoid_opposing_running_backs: bool = False
+    avoid_unsupported_same_team_running_backs: bool = False
+    supported_same_team_running_back_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.locked_player_ids & self.excluded_player_ids:
@@ -66,6 +79,8 @@ class ClassicOptimizationSettings:
             raise ValueError("a locked player cannot have a player-specific exposure limit")
         if self.maximum_fragile_players is not None and self.maximum_fragile_players < 0:
             raise ValueError("maximum_fragile_players cannot be negative")
+        if self.minimum_fragile_player_ceiling < 0:
+            raise ValueError("minimum fragile-player ceiling cannot be negative")
         if (
             self.maximum_secondary_role_players is not None
             and self.maximum_secondary_role_players < 0
@@ -81,6 +96,17 @@ class ClassicOptimizationSettings:
             raise ValueError("ceiling_weight must be between 0 and 1")
         if self.ownership_penalty < 0:
             raise ValueError("ownership_penalty cannot be negative")
+        if self.low_owned_threshold < 0:
+            raise ValueError("low_owned_threshold cannot be negative")
+        if (
+            self.maximum_low_owned_players is not None
+            and self.maximum_low_owned_players < 0
+        ):
+            raise ValueError("maximum_low_owned_players cannot be negative")
+        if self.minimum_average_projected_ownership < 0:
+            raise ValueError(
+                "minimum_average_projected_ownership cannot be negative"
+            )
         if self.minimum_bring_back_projection < 0:
             raise ValueError("minimum_bring_back_projection cannot be negative")
         if self.minimum_stack_projection < 0:
@@ -731,8 +757,12 @@ def _optimize_classic_lineup(
         if player.platform_id in settings.locked_player_ids:
             model.add(selected[player_index] == 1)
 
+    is_fanduel_cfb = slate.sport == Sport.CFB and slate.platform == Platform.FANDUEL
+    risk_guard = model.new_bool_var("enforce_fragile_player_rules") if is_fanduel_cfb else None
+    if risk_guard is not None:
+        model.add_assumption(risk_guard)
     if settings.maximum_fragile_players is not None:
-        model.add(
+        fragile_count_constraint = model.add(
             sum(
                 selected[index]
                 for index, player in enumerate(projected_players)
@@ -740,6 +770,19 @@ def _optimize_classic_lineup(
             )
             <= settings.maximum_fragile_players
         )
+        if risk_guard is not None:
+            fragile_count_constraint.only_enforce_if(risk_guard)
+    if settings.minimum_fragile_player_ceiling:
+        for index, player in enumerate(projected_players):
+            if player.platform_id not in settings.fragile_player_ids:
+                continue
+            projection = projection_matches.by_player_id[player.platform_id]
+            if (
+                projection.ceiling or projection.projected_points
+            ) < settings.minimum_fragile_player_ceiling:
+                fragile_ceiling_constraint = model.add(selected[index] == 0)
+                if risk_guard is not None:
+                    fragile_ceiling_constraint.only_enforce_if(risk_guard)
 
     if settings.maximum_bust_risk_players is not None:
         model.add(
@@ -822,8 +865,51 @@ def _optimize_classic_lineup(
             >= round(settings.minimum_projected_points * points_scale)
         )
 
+    if settings.maximum_low_owned_players is not None:
+        model.add(
+            sum(
+                selected[index]
+                for index, player in enumerate(projected_players)
+                if (
+                    projection_matches.by_player_id[
+                        player.platform_id
+                    ].projected_ownership
+                    is not None
+                    and projection_matches.by_player_id[
+                        player.platform_id
+                    ].projected_ownership
+                    < settings.low_owned_threshold
+                )
+            )
+            <= settings.maximum_low_owned_players
+        )
+
+    if settings.minimum_average_projected_ownership:
+        ownership_scale = 1_000
+        model.add(
+            sum(
+                round(
+                    (
+                        projection_matches.by_player_id[
+                            player.platform_id
+                        ].projected_ownership
+                        or 0
+                    )
+                    * ownership_scale
+                )
+                * selected[index]
+                for index, player in enumerate(projected_players)
+            )
+            >= round(
+                settings.minimum_average_projected_ownership
+                * rules.lineup_size
+                * ownership_scale
+            )
+        )
+
     pass_catcher_positions = {"WR", "TE"}
     offensive_positions = {"QB", "RB", "WR", "TE"}
+    stacked_quarterbacks = []
     for qb_index, qb in enumerate(projected_players):
         if qb.primary_position.value != "QB":
             continue
@@ -837,7 +923,23 @@ def _optimize_classic_lineup(
                      or projection_matches.by_player_id[player.platform_id].projected_points)
                 >= settings.minimum_stack_ceiling
             ]
-            model.add(sum(teammates) >= settings.qb_stack_size * selected[qb_index])
+            if settings.stack_each_quarterback:
+                model.add(
+                    sum(teammates)
+                    >= settings.qb_stack_size * selected[qb_index]
+                )
+            else:
+                stacked = model.new_bool_var(f"stacked_qb_{qb_index}")
+                stacked_quarterbacks.append(stacked)
+                model.add(stacked <= selected[qb_index])
+                if teammates:
+                    model.add(stacked <= sum(teammates))
+                    for teammate in teammates:
+                        model.add(
+                            stacked >= selected[qb_index] + teammate - 1
+                        )
+                else:
+                    model.add(stacked == 0)
         if settings.require_opponent_bring_back:
             opponents = [
                 selected[index] for index, player in enumerate(projected_players)
@@ -849,6 +951,13 @@ def _optimize_classic_lineup(
                 >= settings.minimum_bring_back_ceiling
             ]
             model.add(sum(opponents) >= selected[qb_index])
+
+    if settings.qb_stack_size and not settings.stack_each_quarterback:
+        # FanDuel CFB overwhelmingly rewards two-quarterback builds, but its
+        # strongest historical lineups usually correlate only one of those
+        # quarterbacks. Requiring one stack preserves useful correlation
+        # without consuming four of seven roster slots on two forced stacks.
+        model.add(sum(stacked_quarterbacks) >= 1)
 
     if settings.avoid_dst_opponents:
         for dst_index, dst in enumerate(projected_players):
@@ -866,6 +975,22 @@ def _optimize_classic_lineup(
         for left, (left_index, left_player) in enumerate(running_backs):
             for right_index, right_player in running_backs[left + 1:]:
                 if left_player.team == right_player.opponent:
+                    model.add(selected[left_index] + selected[right_index] <= 1)
+
+    if settings.avoid_unsupported_same_team_running_backs:
+        running_backs = [
+            (index, player) for index, player in enumerate(projected_players)
+            if player.primary_position == Position.RB
+        ]
+        supported = settings.supported_same_team_running_back_ids
+        for left, (left_index, left_player) in enumerate(running_backs):
+            for right_index, right_player in running_backs[left + 1:]:
+                if (
+                    left_player.team == right_player.team
+                    and not {
+                        left_player.platform_id, right_player.platform_id
+                    }.issubset(supported)
+                ):
                     model.add(selected[left_index] + selected[right_index] <= 1)
 
     for previous_ids, minimum_unique in prior_lineups:
@@ -969,6 +1094,40 @@ def _optimize_classic_lineup(
     solver.parameters.max_time_in_seconds = CLASSIC_SOLVER_TIME_LIMIT_SECONDS
     solver.parameters.relative_gap_limit = CLASSIC_SOLVER_RELATIVE_GAP
     status = solver.solve(model)
+    if status == cp_model.UNKNOWN and is_fanduel_cfb:
+        # Large college slates may need more search time to find the first
+        # feasible roster. Keep the same objective and constraints on retry.
+        solver.parameters.max_time_in_seconds = 15
+        status = solver.solve(model)
+    if status == cp_model.UNKNOWN:
+        raise LineupOptimizationError(
+            "the optimizer reached its time limit before finding a valid lineup. "
+            "Feasibility is still unknown."
+        )
+    if status == cp_model.INFEASIBLE and is_fanduel_cfb:
+        qb_count = sum(player.primary_position == Position.QB for player in projected_players)
+        risk_detail = ""
+        error_type = LineupOptimizationError
+        if risk_guard is not None:
+            # Diagnose infeasibility without exporting a roster that bypasses the guard.
+            model.clear_assumptions()
+            model.add(risk_guard == 0)
+            model.clear_objective()
+            solver.parameters.max_time_in_seconds = CLASSIC_SOLVER_TIME_LIMIT_SECONDS
+            risk_status = solver.solve(model)
+            if risk_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                error_type = FragilePlayerConstraintsError
+                risk_detail = " A roster becomes feasible when the fragile-player filters are removed."
+            elif risk_status == cp_model.INFEASIBLE:
+                risk_detail = " The roster remains infeasible with the fragile-player filters removed."
+            else:
+                risk_detail = " The optimizer could not isolate the fragile-player filters within its time limit."
+        raise error_type(
+            "no FanDuel CFB roster fits the current rules. "
+            f"The projected pool after exclusions has {len(projected_players)} players "
+            f"and {qb_count} quarterbacks. Minimum QBs per lineup "
+            f"is {max(1, settings.minimum_quarterbacks)}.{risk_detail}"
+        )
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise LineupOptimizationError(
             "no valid lineup satisfies the roster, team, salary, and projection constraints"

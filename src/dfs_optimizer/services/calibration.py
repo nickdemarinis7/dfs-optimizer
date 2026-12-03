@@ -411,7 +411,13 @@ def list_calibration_records(
     records = []
     for path in root.glob("*.json") if root.is_dir() else ():
         try:
-            records.append(json.loads(path.read_text()))
+            payload = json.loads(path.read_text())
+            if isinstance(payload, list):
+                records.extend(
+                    item for item in payload if isinstance(item, dict)
+                )
+            elif isinstance(payload, dict):
+                records.append(payload)
         except (OSError, json.JSONDecodeError, KeyError):
             continue
     return tuple(sorted(

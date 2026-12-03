@@ -55,7 +55,7 @@ def preflight_lineups(
             f"Expected {expected_lineups} lineups but generated {len(lineups)}.",
         ))
     else:
-        passed.append(f"All {len(lineups)} requested lineups were generated")
+        passed.append(f"Generated lineup count verified · {len(lineups)}")
 
     structure_valid = True
     for number, lineup in enumerate(lineups, 1):

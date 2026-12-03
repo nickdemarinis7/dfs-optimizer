@@ -116,12 +116,69 @@ if slate is None or not projections or not lineups:
 if st.session_state.get("generation_warning"):
     st.warning(st.session_state["generation_warning"], icon=":material/info:")
 
+settings = st.session_state.get("lineup_settings", {})
+workload_comparison = settings.get("experimental_showdown_workload")
+if workload_comparison:
+    if "error" in workload_comparison:
+        st.info(f"Standard projections used. Showdown simulation was unavailable. "
+                f"{workload_comparison['error']}")
+    else:
+        threshold = workload_comparison["threshold"]
+        with st.expander("Experimental Showdown simulation"):
+            if workload_comparison.get("used_for_construction"):
+                st.caption("The optimizer used simulated player averages and ceilings to build this portfolio.")
+            st.caption(f"Lineups are ordered by the simulated chance of reaching {threshold:.1f} points.")
+            st.dataframe([
+                {
+                    "Lineup": row["lineup"],
+                    "Previous order": row["original_lineup"],
+                    "Mean": row["mean_points"],
+                    "P90": row["p90_points"],
+                    "Chance to reach threshold": f"{row['probability_reaching_threshold']:.1%}",
+                }
+                for row in workload_comparison["rows"]
+            ], hide_index=True)
+            sources = workload_comparison.get("context_sources")
+            if sources is not None:
+                st.caption("Simulation inputs · Recent weekly workloads" +
+                           (" · " + " · ".join(sources) if sources else ""))
+                if "Score-aware game paths" not in sources:
+                    st.caption("Game paths unavailable. The simulation used recent team workloads.")
+                if "Passing-down personnel" not in sources:
+                    st.caption("Player-level passing-down participation was unavailable.")
+            fallback = workload_comparison["fixed_projection_players"]
+            if fallback:
+                st.caption("Fixed projections used for " + ", ".join(fallback) + ".")
+
+replaced_unverified_players = settings.get("cfb_replaced_unverified_players")
+if replaced_unverified_players:
+    st.caption(
+        "Rebuilt with verified players after the first build selected "
+        + ", ".join(replaced_unverified_players)
+        + "."
+    )
+requested_lineups = int(settings.get("lineups", 3))
+generated_lineups = settings.get("generated_lineups")
+partial_cfb_portfolio = (
+    slate.sport == Sport.CFB
+    and generated_lineups == len(lineups)
+    and len(lineups) < requested_lineups
+)
+if partial_cfb_portfolio:
+    st.warning(
+        f"Built {len(lineups)} of {requested_lineups} requested lineups. "
+        "The optimizer stopped when it couldn’t fill the next lineup under the "
+        "exposure limits, uniqueness, roster rules, and projection floor. "
+        "Review the available lineups below.",
+        icon=":material/info:",
+    )
+
 diagnostics = analyze_portfolio(lineups, len(projections), len(slate.players))
 report = preflight_lineups(
     slate,
     projections,
     lineups,
-    expected_lineups=int(st.session_state.get("lineup_settings", {}).get("lineups", 3)),
+    expected_lineups=len(lineups) if partial_cfb_portfolio else requested_lineups,
     projection_built_at=st.session_state.get("projection_built_at"),
     salary_loaded_at=st.session_state.get("salary_loaded_at"),
     player_context=tuple(st.session_state.get("player_context", ())),

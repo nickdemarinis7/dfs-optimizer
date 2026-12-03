@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import Mock
 
-from dfs_optimizer.data_sources.nfl_props import parse_nfl_prop_consensus
+from dfs_optimizer.data_sources.nfl_props import (
+    _raise_api_error,
+    parse_nfl_prop_consensus,
+)
 from dfs_optimizer.models import ContestFormat, Platform, Player, Position, Projection, Slate
 from dfs_optimizer.services.props import (
     apply_nfl_prop_projection_signals,
@@ -11,6 +15,18 @@ from dfs_optimizer.services.props import (
 
 
 class NFLPropTests(unittest.TestCase):
+    def test_quota_error_is_actionable_and_does_not_include_request_url(self) -> None:
+        response = Mock(status_code=401)
+        response.json.return_value = {
+            "error_code": "OUT_OF_USAGE_CREDITS",
+            "message": "Usage quota has been reached",
+        }
+
+        with self.assertRaisesRegex(OSError, "usage quota is exhausted") as error:
+            _raise_api_error(response, "NFL player props")
+
+        self.assertNotIn("apiKey", str(error.exception))
+
     def test_parses_median_over_lines_by_player_and_market(self) -> None:
         payload = {"bookmakers": [
             {"markets": [{"key": "player_receptions", "outcomes": [

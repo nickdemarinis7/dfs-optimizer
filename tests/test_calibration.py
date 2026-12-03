@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from dfs_optimizer.backtesting import PlayerResult, evaluate_projection_rows, evaluate_projections
@@ -90,6 +91,27 @@ class CalibrationLedgerTests(unittest.TestCase):
         self.assertEqual(
             saved[0]["player_calibration"][0]["projected_points"],
             projections[0].projected_points,
+        )
+
+    def test_lists_records_from_portable_multi_slate_ledger(self) -> None:
+        records = (
+            {
+                "run_id": "older",
+                "recorded_at_utc": "2026-01-01T00:00:00+00:00",
+            },
+            {
+                "run_id": "newer",
+                "recorded_at_utc": "2026-02-01T00:00:00+00:00",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "season.json"
+            path.write_bytes(calibration_history_bytes(records))
+            saved = list_calibration_records(folder)
+
+        self.assertEqual(
+            tuple(item["run_id"] for item in saved), ("newer", "older")
         )
 
     def test_records_salary_confidence_ownership_and_roi_segments(self) -> None:

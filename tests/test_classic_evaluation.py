@@ -87,6 +87,29 @@ class ClassicScorecardTests(unittest.TestCase):
         self.assertIsNone(result.top_one_rate)
         self.assertTrue(result.data_gaps)
 
+    def test_aggregates_cfb_current_model_replays(self) -> None:
+        first = record("run-1", top_percent=20)
+        first["sport"] = "cfb"
+        first["cfb_current_model_replay"] = {
+            "average_score_change": 10,
+            "best_score_change": 6,
+            "projection_mae_change": -0.4,
+        }
+        second = record("run-2", top_percent=15)
+        second["sport"] = "cfb"
+        second["cfb_current_model_replay"] = {
+            "average_score_change": 4,
+            "best_score_change": 2,
+            "projection_mae_change": 0.2,
+        }
+
+        result = build_classic_scorecard((first, second), sport="cfb")
+
+        self.assertEqual(result.current_model_replay_slates, 2)
+        self.assertEqual(result.average_current_model_score_change, 7)
+        self.assertEqual(result.average_current_model_best_change, 4)
+        self.assertAlmostEqual(result.current_model_projection_mae_change, -0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

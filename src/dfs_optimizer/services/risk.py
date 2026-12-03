@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dfs_optimizer.models import ContestFormat, Platform, Position, Projection, Slate, Sport
+from dfs_optimizer.projections.historical_ranges import RETURNING_RECEIVER_COMPETITION
 from .player_context import PlayerContext
 from .opportunity import apply_opportunity_risk
 
@@ -28,8 +29,58 @@ def recommended_cfb_minimum_projection_ratio(
         # maximum median projection, while its modeled ceilings remained viable.
         return .70 if platform == Platform.FANDUEL else .85
     if lineup_count == 3:
-        return .75
+        # FanDuel's seven-player roster makes a 25% median-quality sacrifice
+        # too costly: the third lineup can otherwise become a collection of
+        # salary-release plays with little realistic ceiling. DK retains the
+        # broader allowance supported by its larger, more flexible roster.
+        return .80 if platform == Platform.FANDUEL else .75
     return 0
+
+
+def suggest_nfl_classic_downside_player_ids(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    opportunity_assessments=(),
+) -> frozenset[str]:
+    """Identify individually viable NFL values that should not cluster.
+
+    These players remain selectable.  The Classic optimizer uses the set as a
+    lineup-level concentration control so a diversified portfolio cannot turn
+    one entry into several simultaneous low-floor bets merely to satisfy
+    uniqueness. The optimizer permits two because retrospective NFL Classic
+    winners in the saved sample sometimes used a pair of volatile values, but
+    it prevents a third from compounding that risk. Expensive stars and players
+    with a median of 15+ points are deliberately outside this rule.
+    """
+    if slate.sport != Sport.NFL or slate.contest_format != ContestFormat.CLASSIC:
+        return frozenset()
+    players = {player.platform_id: player for player in slate.players}
+    assessment_by_id = {
+        item.platform_id: item for item in opportunity_assessments
+    }
+    result = set()
+    for projection in projections:
+        player_id = projection.platform_id or ""
+        player = players.get(player_id)
+        if (
+            player is None
+            or player.primary_position not in {Position.RB, Position.WR, Position.TE}
+            or projection.projected_points >= 15
+        ):
+            continue
+        assessment = assessment_by_id.get(player_id)
+        floor_ratio = (
+            projection.floor / projection.projected_points
+            if projection.floor is not None and projection.projected_points > 0
+            else None
+        )
+        if (
+            (projection.bust_probability or 0) >= .45
+            or (floor_ratio is not None and floor_ratio <= .25)
+            or (assessment is not None and assessment.tier in {"Watch", "Fragile"})
+        ):
+            result.add(player_id)
+    return frozenset(result)
 
 
 def suggest_secondary_role_player_ids(
@@ -186,6 +237,12 @@ def suggest_player_exposure_limits(
         for player in slate.players:
             if player.primary_position not in {Position.RB, Position.WR, Position.TE}:
                 continue
+            projection = projection_by_id.get(player.platform_id)
+            if projection is not None and any(
+                reason.startswith(RETURNING_RECEIVER_COMPETITION)
+                for reason in projection.confidence_reasons
+            ):
+                limits[player.platform_id] = min(limits.get(player.platform_id, 1.0), .50)
             context = context_by_id.get(player.platform_id)
             if context is None:
                 continue
@@ -283,6 +340,12 @@ def suggest_player_exposure_limits(
                 limit = min(limit or 1, .25)
             elif projection.confidence_score < 55:
                 limit = min(limit or 1, .34)
+            elif projection.confidence_score < 75:
+                # A medium-confidence CFB skill player may remain a useful
+                # tournament option, but should not repeatedly occupy a
+                # three-lineup portfolio merely because an old ceiling game
+                # survives in the distribution.
+                limit = min(limit or 1, .50)
         assessment = assessment_by_id.get(player.platform_id)
         assessment_reasons = set(assessment.reasons) if assessment else set()
         if "sharp recent usage or snap-share decline" in assessment_reasons:
@@ -408,6 +471,10 @@ def suggest_default_excluded_player_ids(
                     # demonstrated salary-relief options.
                     projection.projected_points < 1.5
                     and (projection.bust_probability or 0) >= .50
+                    and (
+                        (context := context_by_id.get(player.platform_id)) is None
+                        or context.depth_chart_position is None
+                    )
                 )
             )
         )

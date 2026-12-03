@@ -201,6 +201,7 @@ class RunArchiveTests(unittest.TestCase):
         self.assertTrue(report.lineups_match)
         self.assertEqual(report.changed_confidence_count, 0)
 
+
     def test_detects_tampered_hashed_artifact(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
         lineups = generate_classic_lineups(slate, matches, 1)

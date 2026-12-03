@@ -47,7 +47,8 @@ def fetch_nfl_news_candidates(
     def fetch(team: str):
         team_name = NFL_TEAM_NAMES.get(team, team)
         query = quote_plus(
-            f'"{team_name}" (coach OR injury OR practice OR workload OR snaps) when:{days}d'
+            f'"{team_name}" (coach OR injury OR practice OR workload OR snaps '
+            f'OR trade OR acquired OR signed OR debut) when:{days}d'
         )
         url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
         response = requests.get(

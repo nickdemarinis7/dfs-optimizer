@@ -10,6 +10,7 @@ from dfs_optimizer.services import (
     recommended_cfb_maximum_fragile_players,
     recommended_cfb_minimum_projection_ratio,
     suggest_max_once_player_ids,
+    suggest_nfl_classic_downside_player_ids,
     suggest_player_exposure_limits,
     suggest_secondary_role_player_ids,
     trusted_showdown_core_ids,
@@ -22,6 +23,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PortfolioRiskTests(unittest.TestCase):
+    def test_nfl_classic_downside_values_remain_available_but_cannot_cluster(self) -> None:
+        players = (
+            Player("volatile", "Volatile WR", Position.WR,
+                   (Position.WR, Position.FLEX), 4800, "SEA", "SF", "SEA@SF"),
+            Player("volatile-two", "Second volatile WR", Position.WR,
+                   (Position.WR, Position.FLEX), 4500, "SF", "SEA", "SEA@SF"),
+            Player("stable", "Stable WR", Position.WR,
+                   (Position.WR, Position.FLEX), 6500, "SEA", "SF", "SEA@SF"),
+            Player("star", "Volatile star", Position.WR,
+                   (Position.WR, Position.FLEX), 9000, "SF", "SEA", "SEA@SF"),
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.CLASSIC, players, "test", Sport.NFL,
+        )
+        projections = (
+            Projection("Volatile WR", "SEA", 10, "volatile", floor=1,
+                       bust_probability=.50),
+            Projection("Second volatile WR", "SF", 9, "volatile-two", floor=1,
+                       bust_probability=.20),
+            Projection("Stable WR", "SEA", 12, "stable", floor=7,
+                       bust_probability=.20),
+            Projection("Volatile star", "SF", 18, "star", floor=4,
+                       bust_probability=.50),
+        )
+
+        suggestions = suggest_nfl_classic_downside_player_ids(
+            slate, projections
+        )
+
+        self.assertEqual(
+            suggestions, frozenset({"volatile", "volatile-two"})
+        )
     def test_excludes_unverified_nfl_classic_practice_squad_profile(self) -> None:
         player = Player(
             "reserve", "Devin Neal", Position.RB,
@@ -141,6 +174,12 @@ class PortfolioRiskTests(unittest.TestCase):
         self.assertEqual(
             recommended_cfb_minimum_projection_ratio(Platform.DRAFTKINGS, 2), .85
         )
+        self.assertEqual(
+            recommended_cfb_minimum_projection_ratio(Platform.FANDUEL, 3), .80
+        )
+        self.assertEqual(
+            recommended_cfb_minimum_projection_ratio(Platform.DRAFTKINGS, 3), .75
+        )
 
     def test_unconfirmed_cfb_rb2_is_capped_to_one_portfolio_entry(self) -> None:
         player = Player(
@@ -183,6 +222,25 @@ class PortfolioRiskTests(unittest.TestCase):
 
         self.assertEqual(
             suggest_player_exposure_limits(slate, (projection,), (context,)), {}
+        )
+
+    def test_medium_confidence_cfb_skill_player_is_capped_once_in_three(self) -> None:
+        player = Player(
+            "volatile", "Volatile starter", Position.RB,
+            (Position.RB, Position.FLEX), 6800, "MIZZ", "IND", "MIZZ@IND",
+        )
+        slate = Slate(
+            Platform.FANDUEL, ContestFormat.CLASSIC, (player,), "test", Sport.CFB,
+        )
+        projection = Projection(
+            player.name, player.team, 14, platform_id=player.platform_id,
+            floor=6, ceiling=34, bust_probability=.30,
+            opportunity_stability=.40, confidence_score=71,
+        )
+
+        self.assertEqual(
+            suggest_player_exposure_limits(slate, (projection,)),
+            {player.platform_id: .50},
         )
 
     def test_expanded_full_practice_player_escapes_stale_questionable_cap(self) -> None:
@@ -794,6 +852,30 @@ class PortfolioRiskTests(unittest.TestCase):
         )
 
         self.assertEqual(suggestions, frozenset({"reserve"}))
+
+    def test_keeps_verified_depth_player_available_but_max_once(self) -> None:
+        player = Player(
+            "depth-te", "Verified depth tight end", Position.TE,
+            (Position.TE, Position.FLEX), 200, "HOU", "IND", "IND@HOU",
+        )
+        slate = Slate(
+            Platform.DRAFTKINGS, ContestFormat.SINGLE_GAME, (player,), "test"
+        )
+        projection = Projection(
+            player.name, player.team, .52, platform_id=player.platform_id,
+            floor=0, ceiling=4, p10=0, p25=0, p75=.94, p90=4,
+            bust_probability=.65, opportunity_stability=0,
+        )
+        context = PlayerContext("depth-te", 4, None, None, True)
+
+        self.assertNotIn(
+            player.platform_id,
+            suggest_default_excluded_player_ids(slate, (projection,), (context,)),
+        )
+        self.assertIn(
+            player.platform_id,
+            suggest_max_once_player_ids(slate, (projection,), (context,)),
+        )
 
     def test_excludes_unconfirmed_second_kicker(self) -> None:
         players = (

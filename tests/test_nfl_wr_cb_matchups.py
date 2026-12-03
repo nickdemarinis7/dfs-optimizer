@@ -19,6 +19,8 @@ DET Jameson Williams R 18% 6-2 179 37% 24% 40% 268 17% 0.36 0% 0.12 S NE Christi
     assert item.projected_shadow is True
     assert item.receiver_right_pct == 40
     assert item.defender_left_pct == 56
+    assert item.receiver_routes_run == 268
+    assert item.receiver_targets_per_route == .17
 
 
 def test_parses_zone_rate_when_printed_on_middle_receiver_row() -> None:

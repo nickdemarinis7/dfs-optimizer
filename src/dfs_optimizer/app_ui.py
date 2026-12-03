@@ -53,21 +53,24 @@ def apply_app_style() -> None:
             --ls-surface: color-mix(in srgb, var(--background-color) 94%, transparent);
             --ls-raised: color-mix(in srgb, var(--secondary-background-color) 76%, var(--background-color));
             --ls-shadow: 0 10px 30px color-mix(in srgb, #020617 10%, transparent);
+            --ls-shadow-soft: 0 1px 2px color-mix(in srgb, #020617 8%, transparent),
+                0 12px 36px color-mix(in srgb, #020617 7%, transparent);
         }
         /* A focused workspace that still gives dense lineup tables room. */
         .stMainBlockContainer,
         [data-testid="stMainBlockContainer"] {
-            max-width: 54rem;
+            max-width: 58rem;
             /* Streamlit Cloud's toolbar overlays the document. Reserve its
                height plus the iPhone safe area so navigation is never hidden. */
-            padding-top: calc(4.75rem + env(safe-area-inset-top)) !important;
+            padding-top: calc(4.35rem + env(safe-area-inset-top)) !important;
             padding-bottom: calc(7rem + env(safe-area-inset-bottom));
         }
 
         /* A restrained product canvas and crisp type hierarchy. */
         .stApp {
             background:
-                radial-gradient(circle at 8% 0%, rgba(var(--ls-primary-rgb), .085), transparent 25rem),
+                radial-gradient(circle at 12% -5%, rgba(var(--ls-primary-rgb), .13), transparent 31rem),
+                radial-gradient(circle at 90% 16%, rgba(var(--ls-secondary-rgb), .055), transparent 27rem),
                 linear-gradient(
                     180deg,
                     var(--background-color) 0%,
@@ -92,19 +95,19 @@ def apply_app_style() -> None:
             width: 100%;
             max-width: 100%;
             box-sizing: border-box;
-            padding: .42rem .5rem;
-            margin: 0 0 1.85rem;
+            padding: .48rem .58rem;
+            margin: 0 0 1.55rem;
             border: 1px solid var(--ls-line);
-            border-radius: 18px;
+            border-radius: 20px;
             background: color-mix(in srgb, var(--background-color) 88%, transparent);
             box-shadow:
                 0 1px 0 color-mix(in srgb, var(--text-color) 7%, transparent) inset,
-                var(--ls-shadow);
+                var(--ls-shadow-soft);
             backdrop-filter: blur(22px) saturate(150%);
             -webkit-backdrop-filter: blur(22px) saturate(150%);
         }
         .st-key-lineup-studio-topbar .stButton > button {
-            min-height: 2.35rem;
+            min-height: 2.45rem;
             padding: .35rem .75rem;
             border: 0;
             background: var(--ls-raised);
@@ -115,9 +118,9 @@ def apply_app_style() -> None:
         .lineup-studio-brand {
             display: flex;
             align-items: center;
-            gap: .7rem;
+            gap: .62rem;
             color: var(--ls-ink);
-            font-size: .8rem;
+            font-size: .76rem;
             font-weight: 700;
             letter-spacing: .025em;
             white-space: nowrap;
@@ -138,8 +141,8 @@ def apply_app_style() -> None:
         .lineup-studio-mark {
             display: grid;
             place-items: center;
-            width: 2.25rem;
-            height: 2.25rem;
+            width: 2.15rem;
+            height: 2.15rem;
             border: 1px solid rgba(255, 255, 255, .24);
             border-radius: 12px;
             color: white;
@@ -153,7 +156,7 @@ def apply_app_style() -> None:
         .lineup-studio-steps {
             display: flex;
             align-items: center;
-            gap: .35rem;
+            gap: .28rem;
         }
         .lineup-studio-utility-label {
             padding: .25rem .65rem;
@@ -164,34 +167,54 @@ def apply_app_style() -> None:
             font-weight: 600;
         }
         .lineup-studio-step {
-            width: 1.5rem;
-            height: .22rem;
+            display: flex;
+            align-items: center;
+            gap: .32rem;
+            min-height: 1.9rem;
+            padding: .22rem .5rem .22rem .28rem;
+            border: 1px solid transparent;
             border-radius: 999px;
-            background: color-mix(in srgb, var(--text-color) 16%, transparent);
+            color: var(--ls-muted);
+            background: transparent;
+            font-size: .68rem;
+            font-weight: 650;
         }
-        .lineup-studio-step.complete { background: rgba(var(--ls-primary-rgb), .38); }
+        .lineup-studio-step-number {
+            display: grid;
+            place-items: center;
+            width: 1.28rem;
+            height: 1.28rem;
+            border-radius: 999px;
+            color: var(--ls-muted);
+            background: var(--ls-raised);
+            font-size: .62rem;
+        }
+        .lineup-studio-step.complete { color: var(--ls-ink); }
+        .lineup-studio-step.complete .lineup-studio-step-number {
+            color: var(--ls-primary);
+            background: var(--ls-soft);
+        }
         .lineup-studio-step.active {
-            width: 2.35rem;
+            border-color: rgba(var(--ls-primary-rgb), .22);
+            color: var(--ls-primary);
+            background: var(--ls-soft);
+        }
+        .lineup-studio-step.active .lineup-studio-step-number {
+            color: white;
             background: var(--ls-primary);
         }
-        .lineup-studio-step-label {
-            margin-left: .4rem;
-            color: var(--ls-muted);
-            font-size: .74rem;
-            font-weight: 550;
-        }
         .lineup-studio-summary {
-            padding: 1rem 1.05rem;
+            padding: 1.05rem 1.15rem;
             margin: .2rem 0 1.35rem;
             border: 1px solid rgba(var(--ls-primary-rgb), .13);
-            border-radius: 18px;
+            border-radius: 20px;
             background: linear-gradient(
                 115deg,
                 rgba(var(--ls-primary-rgb), .12),
                 color-mix(in srgb, var(--background-color) 91%, transparent) 52%,
                 rgba(var(--ls-secondary-rgb), .055)
             );
-            box-shadow: var(--ls-shadow);
+            box-shadow: var(--ls-shadow-soft);
         }
         .lineup-studio-summary strong {
             display: block;
@@ -208,8 +231,8 @@ def apply_app_style() -> None:
             position: relative;
             isolation: isolate;
             overflow: hidden;
-            padding: 1rem 0 1.1rem;
-            margin: -.2rem 0 1.1rem;
+            padding: 1.25rem 0 1rem;
+            margin: -.2rem 0 .95rem;
         }
         .lineup-studio-hero::before {
             content: "";
@@ -217,40 +240,40 @@ def apply_app_style() -> None:
             z-index: -1;
             top: .2rem;
             left: 0;
-            width: 3.2rem;
-            height: .28rem;
+            width: 2.75rem;
+            height: .24rem;
             border-radius: 999px;
             background: linear-gradient(90deg, var(--ls-primary), var(--ls-secondary));
             box-shadow: 0 0 24px rgba(var(--ls-primary-rgb), .24);
-        }
-        .lineup-studio-hero::after {
-            content: "";
-            position: absolute;
-            z-index: -2;
-            width: 17rem;
-            height: 17rem;
-            top: -10rem;
-            right: -4rem;
-            border-radius: 50%;
-            background: radial-gradient(circle, rgba(var(--ls-primary-rgb), .15), transparent 68%);
-            filter: blur(2px);
         }
         .lineup-studio-hero h1 {
             max-width: 18ch;
             margin: 0 0 .55rem;
             color: var(--ls-ink);
-            font-size: clamp(2.1rem, 5vw, 3.25rem);
+            font-size: clamp(2.15rem, 5vw, 3.35rem);
             font-weight: 720;
-            line-height: 1.02;
+            line-height: 1.01;
             letter-spacing: -.052em;
         }
         .lineup-studio-hero p {
             max-width: 34rem;
             margin: 0;
             color: var(--ls-muted);
-            font-size: 1rem;
+            font-size: 1.01rem;
             line-height: 1.55;
             letter-spacing: -.018em;
+        }
+        .lineup-studio-hero.compact {
+            padding: .8rem 0 .55rem;
+            margin-bottom: .6rem;
+        }
+        .lineup-studio-hero.compact h1 {
+            font-size: clamp(1.85rem, 4vw, 2.55rem);
+            margin-bottom: .38rem;
+        }
+        .lineup-studio-hero.compact p {
+            max-width: 40rem;
+            font-size: .92rem;
         }
         .lineup-studio-features {
             display: flex;
@@ -265,9 +288,9 @@ def apply_app_style() -> None:
             padding: .9rem 1rem;
             margin: .15rem 0 1.05rem;
             border: 1px solid rgba(var(--ls-primary-rgb), .12);
-            border-radius: 16px;
+            border-radius: 18px;
             background: color-mix(in srgb, var(--background-color) 78%, transparent);
-            box-shadow: var(--ls-shadow);
+            box-shadow: var(--ls-shadow-soft);
         }
         .lineup-studio-guide-number {
             display: grid;
@@ -292,6 +315,63 @@ def apply_app_style() -> None:
             color: var(--ls-muted);
             font-size: .83rem;
             line-height: 1.45;
+        }
+        .lineup-studio-loading {
+            overflow: hidden;
+            padding: 1rem 1.05rem;
+            margin: .2rem 0 1rem;
+            border: 1px solid rgba(var(--ls-primary-rgb), .22);
+            border-radius: 18px;
+            background: linear-gradient(
+                135deg,
+                rgba(var(--ls-primary-rgb), .11),
+                color-mix(in srgb, var(--background-color) 94%, transparent) 58%
+            );
+            box-shadow: var(--ls-shadow-soft);
+        }
+        .lineup-studio-loading-head {
+            display: flex;
+            align-items: center;
+            gap: .8rem;
+        }
+        .lineup-studio-loading-mark {
+            position: relative;
+            flex: 0 0 auto;
+            width: 2rem;
+            height: 2rem;
+            border: 2px solid rgba(var(--ls-primary-rgb), .22);
+            border-top-color: var(--ls-primary);
+            border-radius: 50%;
+            animation: lineup-studio-spin .85s linear infinite;
+        }
+        .lineup-studio-loading-copy strong {
+            display: block;
+            margin-bottom: .1rem;
+            color: var(--ls-ink);
+            font-size: .92rem;
+        }
+        .lineup-studio-loading-copy span {
+            color: var(--ls-muted);
+            font-size: .8rem;
+            line-height: 1.35;
+        }
+        .lineup-studio-loading-track {
+            overflow: hidden;
+            height: .25rem;
+            margin-top: .85rem;
+            border-radius: 999px;
+            background: color-mix(in srgb, var(--text-color) 11%, transparent);
+        }
+        .lineup-studio-loading-progress {
+            height: 100%;
+            border-radius: inherit;
+            background: linear-gradient(90deg, var(--ls-primary), var(--ls-secondary));
+            transition: width 240ms ease;
+        }
+        @keyframes lineup-studio-spin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) {
+            .lineup-studio-loading-mark { animation: none; }
+            .lineup-studio-loading-progress { transition: none; }
         }
         .lineup-studio-section-label {
             margin: 1.5rem 0 .55rem;
@@ -345,7 +425,7 @@ def apply_app_style() -> None:
             border: 1px solid var(--ls-line);
             background: var(--ls-surface);
             box-shadow: var(--ls-shadow);
-            border-radius: 20px;
+            border-radius: 22px;
             backdrop-filter: blur(16px);
             -webkit-backdrop-filter: blur(16px);
         }
@@ -363,7 +443,7 @@ def apply_app_style() -> None:
 
         /* Large, calm touch targets. */
         .stButton > button, .stDownloadButton > button {
-            min-height: 3rem;
+            min-height: 3.1rem;
             font-weight: 620;
             border-width: 0;
             transition: transform 120ms ease, box-shadow 120ms ease;
@@ -409,9 +489,28 @@ def apply_app_style() -> None:
             border-radius: 18px;
             box-shadow: 0 12px 32px rgba(15, 23, 42, .045);
         }
+        .st-key-landing-upload-card {
+            margin-top: .35rem;
+        }
+        .st-key-landing-upload-card [data-testid="stVerticalBlockBorderWrapper"] {
+            padding: 1.15rem 1.2rem .95rem;
+            border-color: rgba(var(--ls-primary-rgb), .20);
+            background: linear-gradient(
+                145deg,
+                rgba(var(--ls-primary-rgb), .075),
+                color-mix(in srgb, var(--background-color) 95%, transparent) 45%
+            );
+        }
+        .st-key-landing-upload-card [data-testid="stFileUploaderDropzone"] {
+            min-height: 5.25rem;
+            padding-top: .7rem;
+            padding-bottom: .7rem;
+            border-style: solid;
+            background: color-mix(in srgb, var(--background-color) 88%, transparent);
+        }
         [data-testid="stDataFrame"] {
             border: 1px solid var(--ls-line);
-            border-radius: 12px;
+            border-radius: 16px;
             overflow: hidden;
             box-shadow: 0 12px 30px rgba(30, 45, 65, .055);
         }
@@ -434,7 +533,7 @@ def apply_app_style() -> None:
         }
         [data-testid="stAlert"] {
             border: 0;
-            border-radius: 12px;
+            border-radius: 14px;
         }
         [data-testid="stSegmentedControl"] {
             padding: .25rem;
@@ -474,7 +573,8 @@ def apply_app_style() -> None:
                 padding: .35rem .62rem;
                 transform: none;
             }
-            .lineup-studio-step-label { display: none; }
+            .lineup-studio-step { padding-right: .28rem; }
+            .lineup-studio-step-text { display: none; }
             .lineup-studio-hero { margin-bottom: 1.15rem; }
             .lineup-studio-hero h1 {
                 max-width: 15ch;
@@ -497,6 +597,12 @@ def apply_app_style() -> None:
             .lineup-studio-journey-step span { margin: 0; }
             [data-testid="stVerticalBlockBorderWrapper"] { border-radius: 17px; }
             [data-testid="stFileUploaderDropzone"] { min-height: 6.5rem; }
+            .st-key-landing-upload-card [data-testid="stVerticalBlockBorderWrapper"] {
+                padding: .95rem .9rem .75rem;
+            }
+            .st-key-landing-upload-card [data-testid="stFileUploaderDropzone"] {
+                min-height: 4.75rem;
+            }
             [data-testid="stDataFrame"] { font-size: .78rem; }
         }
         </style>
@@ -518,8 +624,15 @@ def page_kicker(
         else "FanDuel" if detected_platform == "fanduel"
         else "DFS"
     )
+    step_names = ("Set up", "Build", "Review")
     steps = "".join(
-        f'<span class="lineup-studio-step {"complete" if step and number < step else "active" if number == step else ""}"></span>'
+        f'<span class="lineup-studio-step '
+        f'{"complete" if step and number < step else "active" if number == step else ""}">'
+        f'<span class="lineup-studio-step-number">'
+        f'{"✓" if step and number < step else number}</span>'
+        f'<span class="lineup-studio-step-text">'
+        f'{escape(step_names[number - 1] if number <= len(step_names) else f"Step {number}")}'
+        f'</span></span>'
         for number in range(1, total_steps + 1)
     )
     with st.container(
@@ -543,7 +656,6 @@ def page_kicker(
                 f"""
             <div class="lineup-studio-steps">
                 {steps}
-                <span class="lineup-studio-step-label">{escape(label)} · {step}/{total_steps}</span>
             </div>
                 """
             )
@@ -618,10 +730,38 @@ def summary_strip(title: str, detail: str) -> None:
     )
 
 
-def hero(title: str, subtitle: str) -> None:
+def loading_state(
+    target,
+    title: str,
+    detail: str,
+    *,
+    step: int = 1,
+    total_steps: int = 4,
+) -> None:
+    """Render compact, user-facing progress into an existing placeholder."""
+    progress = max(8, min(100, round(step / max(total_steps, 1) * 100)))
+    target.html(
+        f"""
+        <div class="lineup-studio-loading" role="status" aria-live="polite">
+            <div class="lineup-studio-loading-head">
+                <span class="lineup-studio-loading-mark" aria-hidden="true"></span>
+                <div class="lineup-studio-loading-copy">
+                    <strong>{escape(title)}</strong>
+                    <span>{escape(detail)}</span>
+                </div>
+            </div>
+            <div class="lineup-studio-loading-track" aria-hidden="true">
+                <div class="lineup-studio-loading-progress" style="width: {progress}%"></div>
+            </div>
+        </div>
+        """
+    )
+
+
+def hero(title: str, subtitle: str, *, compact: bool = False) -> None:
     st.html(
         f"""
-        <div class="lineup-studio-hero">
+        <div class="lineup-studio-hero{' compact' if compact else ''}">
             <h1>{escape(title)}</h1>
             <p>{escape(subtitle)}</p>
         </div>

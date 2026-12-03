@@ -70,6 +70,7 @@ class SingleGameOptimizationSettings:
     player_exposure_limits: tuple[tuple[str, float], ...] = ()
     fragile_player_ids: frozenset[str] = frozenset()
     maximum_fragile_players: int | None = None
+    simulated_objectives: tuple[tuple[str, float, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.minimum_multiplier_ceiling < 0:
@@ -121,6 +122,21 @@ class SingleGameOptimizationSettings:
 
 def optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMatchResult, rules: SingleGameRules | None = None, settings: SingleGameOptimizationSettings | None = None) -> OptimizedSingleGameLineup:
     return _optimize_single_game_lineup(slate, projection_matches, rules, (), frozenset(), frozenset(), settings=settings)
+
+
+def passes_multiplier_screen(player, projection, rules, settings) -> bool:
+    ceiling = (
+        projection.ceiling if projection.ceiling is not None
+        else projection.projected_points
+    )
+    return (
+        (settings.multiplier_positions is None
+         or player.primary_position in settings.multiplier_positions)
+        and ceiling * rules.multiplier >= settings.minimum_multiplier_ceiling
+        and (settings.maximum_multiplier_bust_probability is None
+             or (projection.bust_probability or 0)
+             <= settings.maximum_multiplier_bust_probability)
+    )
 
 
 def generate_single_game_lineups(
@@ -200,6 +216,43 @@ def generate_single_game_lineups(
     return tuple(lineups)
 
 
+def _opposing_defense_candidates(
+    slate: Slate,
+    matches: ProjectionMatchResult,
+    settings: SingleGameOptimizationSettings,
+    qb_id: str,
+) -> tuple[OptimizedSingleGameLineup, ...]:
+    qb = next((player for player in slate.players
+               if player.platform_id == qb_id and player.primary_position == Position.QB), None)
+    if qb is None or qb_id in settings.locked_player_ids:
+        return ()
+    defense = next((player for player in slate.players
+                    if player.team == qb.opponent and player.primary_position == Position.DST
+                    and player.platform_id not in settings.excluded_player_ids
+                    and player.platform_id in matches.by_player_id), None)
+    if defense is None:
+        return ()
+    seed_settings = replace(
+        settings,
+        locked_player_ids=settings.locked_player_ids | {defense.platform_id},
+        excluded_player_ids=settings.excluded_player_ids | {qb_id},
+        required_portfolio_player_ids=settings.required_portfolio_player_ids - {qb_id},
+    )
+    seeds = []
+    used_multipliers = set()
+    for weight in (.3, .7, .3, .7):
+        try:
+            lineup = _optimize_single_game_lineup(
+                slate, matches, None, (), frozenset(), frozenset(used_multipliers),
+                settings=replace(seed_settings, ceiling_weight=weight),
+            )
+        except LineupOptimizationError:
+            continue
+        seeds.append(lineup)
+        used_multipliers.add(lineup.entries[0].player.platform_id)
+    return tuple(seeds)
+
+
 def generate_single_game_3max_portfolio(
     slate: Slate,
     projection_matches: ProjectionMatchResult,
@@ -210,8 +263,14 @@ def generate_single_game_3max_portfolio(
     minimum_p90_ratio: float = .80,
     universal_core_player_ids: frozenset[str] = frozenset(),
     special_teams_settings: SingleGameOptimizationSettings | None = None,
+    candidate_diagnostics: list[dict] | None = None,
+    opposing_defense_qb_id: str | None = None,
 ) -> tuple[OptimizedSingleGameLineup, ...]:
-    """Select two balanced builds and one highest-ceiling build jointly."""
+    """Select two balanced builds and one highest-ceiling build jointly.
+
+    An optional quarterback ID seeds opposing-defense builds without requiring
+    their selection or relaxing any portfolio constraints.
+    """
     if not 0 < minimum_p90_ratio <= 1:
         raise ValueError("minimum_p90_ratio must be greater than 0 and at most 1")
     balanced_settings = replace(settings, ceiling_weight=0.30)
@@ -221,6 +280,34 @@ def generate_single_game_3max_portfolio(
     candidate_settings_options = (balanced_settings, ceiling_settings) + (
         (special_teams_settings,) if special_teams_settings is not None else ()
     )
+    trace = None
+    if candidate_diagnostics is not None:
+        trace = {
+            "minimum_unique_players": minimum_unique_players,
+            "status": "candidate search",
+            "players": [],
+        }
+        candidate_diagnostics.append(trace)
+        rules = single_game_rules_for(slate.platform)
+        for player in slate.players:
+            projection = projection_matches.by_player_id.get(player.platform_id)
+            eligible_modes = []
+            for mode, options in zip(
+                ("balanced", "ceiling", "special teams"), candidate_settings_options
+            ):
+                if (
+                    projection is not None
+                    and player.multiplier_salary is not None
+                    and projection.projected_points >= options.minimum_player_projection
+                    and player.platform_id not in options.excluded_player_ids
+                    and passes_multiplier_screen(player, projection, rules, options)
+                ):
+                    eligible_modes.append(mode)
+            trace["players"].append({
+                "player_id": player.platform_id,
+                "name": player.name,
+                "eligible_modes": eligible_modes,
+            })
     for candidate_settings in candidate_settings_options:
         unrestricted_settings = replace(
             candidate_settings, limited_player_ids=frozenset()
@@ -321,12 +408,11 @@ def generate_single_game_3max_portfolio(
             lineup.entries[0].player.platform_id, []
         ).append(lineup)
 
+    simulation = {pid: (average, p90) for pid, average, p90 in settings.simulated_objectives}
+
     def seed_score(lineup: OptimizedSingleGameLineup) -> float:
         return sum(
-            (
-                entry.projection.projected_points * .55
-                + (entry.projection.ceiling or entry.projection.projected_points) * .45
-            ) * entry.point_multiplier
+            _weighted_points(entry.projection, simulation.get(entry.player.platform_id), .45) * entry.point_multiplier
             for entry in lineup.entries
         )
 
@@ -345,6 +431,30 @@ def generate_single_game_3max_portfolio(
             reverse=True,
         )[:variants_per_multiplier]
     )
+    if opposing_defense_qb_id is not None:
+        seeds = _opposing_defense_candidates(
+            slate, projection_matches, settings, opposing_defense_qb_id
+        )
+        retained_keys = {
+            (lineup.entries[0].player.platform_id,
+             frozenset(entry.player.platform_id for entry in lineup.entries))
+            for lineup in candidates
+        }
+        additions = tuple(
+            lineup for lineup in seeds
+            if (lineup.entries[0].player.platform_id,
+                frozenset(entry.player.platform_id for entry in lineup.entries))
+            not in retained_keys
+        )
+        candidates += additions
+        if trace is not None:
+            trace["opposing_defense_candidates_added"] = len(additions)
+    if trace is not None:
+        trace["generated_by_multiplier"] = {
+            player_id: len(lineups)
+            for player_id, lineups in sorted(candidates_by_captain.items())
+        }
+        trace["retained_candidate_count"] = len(candidates)
     special_candidate_indexes = [
         index for index, lineup in enumerate(candidates)
         if (
@@ -353,6 +463,8 @@ def generate_single_game_3max_portfolio(
         ) in special_candidate_keys
     ]
     if len(candidates) < 3:
+        if trace is not None:
+            trace["status"] = "insufficient candidates"
         raise LineupOptimizationError("not enough Showdown candidates for a 3-max portfolio")
     from dfs_optimizer.services.scenarios import (
         PORTFOLIO_SELECTION_SIMULATIONS,
@@ -364,6 +476,17 @@ def generate_single_game_3max_portfolio(
     minimum_candidate_p90 = (
         max(item.p90 for item in scenario_analysis) * minimum_p90_ratio
     )
+    if trace is not None:
+        trace["minimum_p90"] = minimum_candidate_p90
+        trace["candidates"] = [
+            {
+                "player_ids": [entry.player.platform_id for entry in lineup.entries],
+                "projection": lineup.projected_points,
+                "p90": analysis.p90,
+                "passed_p90_floor": analysis.p90 >= minimum_candidate_p90,
+            }
+            for lineup, analysis in zip(candidates, scenario_analysis)
+        ]
 
     model = cp_model.CpModel()
     balanced = [model.new_bool_var(f"balanced_{i}") for i in range(len(candidates))]
@@ -478,12 +601,10 @@ def generate_single_game_3max_portfolio(
         total = 0.0
         for entry in lineup.entries:
             projection = entry.projection
-            upper = projection.ceiling or projection.projected_points
             ownership = projection.projected_ownership or 0
             bust_probability = projection.bust_probability or 0
             total += (
-                projection.projected_points * (1 - role_settings.ceiling_weight)
-                + upper * role_settings.ceiling_weight
+                _weighted_points(projection, simulation.get(entry.player.platform_id), role_settings.ceiling_weight)
                 - ownership * role_settings.ownership_penalty
                 - bust_probability * role_settings.bust_probability_penalty
             ) * entry.point_multiplier
@@ -503,11 +624,28 @@ def generate_single_game_3max_portfolio(
     solver.parameters.random_seed = 0
     solver.parameters.max_time_in_seconds = 15
     status = solver.solve(model)
+    if trace is not None:
+        trace["status"] = solver.status_name(status)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise LineupOptimizationError("no valid joint Showdown portfolio was found")
     balanced_lineups = [candidates[i] for i in range(len(candidates)) if solver.value(balanced[i])]
     ceiling_lineup = next(candidates[i] for i in range(len(candidates)) if solver.value(ceiling[i]))
+    if trace is not None:
+        for i, row in enumerate(trace["candidates"]):
+            row["selected_as"] = (
+                "balanced" if solver.value(balanced[i])
+                else "ceiling" if solver.value(ceiling[i]) else None
+            )
     return tuple(balanced_lineups + [ceiling_lineup])
+
+
+def _weighted_points(projection, simulated, ceiling_weight):
+    if simulated is None:
+        average = projection.projected_points
+        ceiling = projection.ceiling if projection.ceiling is not None else average
+    else:
+        average, ceiling = simulated
+    return average * (1 - ceiling_weight) + ceiling * ceiling_weight
 
 
 def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMatchResult, rules: SingleGameRules | None, previous_lineups: tuple[frozenset[str], ...], excluded: frozenset[str], multiplier_excluded: frozenset[str], minimum_unique: int = 1, settings: SingleGameOptimizationSettings | None = None) -> OptimizedSingleGameLineup:
@@ -546,20 +684,7 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
         if players[i].platform_id in multiplier_excluded:
             model.add(multiplier[i] == 0)
         projection = projection_matches.by_player_id[players[i].platform_id]
-        raw_multiplier_ceiling = (
-            projection.ceiling
-            if projection.ceiling is not None
-            else projection.projected_points
-        )
-        multiplier_ceiling = raw_multiplier_ceiling * rules.multiplier
-        if (
-            settings.multiplier_positions is not None
-            and players[i].primary_position not in settings.multiplier_positions
-        ) or multiplier_ceiling < settings.minimum_multiplier_ceiling or (
-            settings.maximum_multiplier_bust_probability is not None
-            and (projection.bust_probability or 0)
-            > settings.maximum_multiplier_bust_probability
-        ):
+        if not passes_multiplier_screen(players[i], projection, rules, settings):
             model.add(multiplier[i] == 0)
     for previous in previous_lineups:
         model.add(sum(multiplier[i] + flex[i] for i, player in enumerate(players) if player.platform_id in previous) <= rules.lineup_size - minimum_unique)
@@ -630,14 +755,14 @@ def _optimize_single_game_lineup(slate: Slate, projection_matches: ProjectionMat
                 + rules.lineup_size * (1 - multiplier[dst_index] - flex[dst_index])
             )
     scale = 1_000
+    simulation = {pid: (average, p90) for pid, average, p90 in settings.simulated_objectives}
+
     def objective_points(player: Player) -> float:
         projection = projection_matches.by_player_id[player.platform_id]
-        ceiling = projection.ceiling if projection.ceiling is not None else projection.projected_points
         ownership = projection.projected_ownership or 0
         bust_probability = projection.bust_probability or 0
         return (
-            projection.projected_points * (1 - settings.ceiling_weight)
-            + ceiling * settings.ceiling_weight
+            _weighted_points(projection, simulation.get(player.platform_id), settings.ceiling_weight)
             - ownership * settings.ownership_penalty
             - bust_probability * settings.bust_probability_penalty
         )

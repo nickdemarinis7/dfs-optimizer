@@ -26,7 +26,7 @@ from dfs_optimizer.rules import cfb_scoring_for, classic_rules_for
 from .player_context import PlayerContext
 
 
-CFB_FORECAST_MODEL_VERSION = "cfb-team-share-v11"
+CFB_FORECAST_MODEL_VERSION = "cfb-role-participation-v18"
 CFB_OWNERSHIP_MODEL_VERSION = "cfb-classic-v2"
 
 
@@ -53,6 +53,23 @@ class _GameStats:
     receiving_yards: float = 0
     receiving_touchdowns: float = 0
     targets: float = 0
+    red_zone_opportunities: float = 0
+    goal_line_opportunities: float = 0
+    third_down_opportunities: float = 0
+    passing_down_opportunities: float = 0
+
+    @property
+    def opportunity_quality(self) -> float:
+        """Value-weighted workload derived from attributed play data."""
+        base = self.passing_attempts + self.rushing_attempts + self.targets
+        return (
+            base
+            + self.targets * .35
+            + self.red_zone_opportunities * .40
+            + self.goal_line_opportunities * .75
+            + self.third_down_opportunities * .15
+            + self.passing_down_opportunities * .20
+        )
 
 
 @dataclass(slots=True)
@@ -267,10 +284,12 @@ def build_cfb_projections_from_file(
 
     games: dict[tuple[str, str, str, str, int], _GameStats] = defaultdict(_GameStats)
     team_games: dict[tuple[str, str, int], _TeamGameStats] = defaultdict(_TeamGameStats)
+    team_receiving_plays: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    player_receiving_plays: dict[tuple[str, str, str, int], set[str]] = defaultdict(set)
     team_weeks: dict[str, set[int]] = defaultdict(set)
     team_votes: dict[str, Counter[str]] = defaultdict(Counter)
     with Path(source).open(encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
+        for row_number, row in enumerate(csv.DictReader(handle)):
             team = row.get("team", "")
             opponent = row.get("opponent", "")
             game_id = row.get("game_id", "")
@@ -293,6 +312,12 @@ def build_cfb_projections_from_file(
             touchdown = _normalized_value(row, "touchdown_player")
             if team and game_id:
                 team_stats = team_games[(team, game_id, week)]
+                receiver = reception or target
+                if receiver:
+                    play = row.get("play_id") or f"row-{row_number}"
+                    team_receiving_plays[(team, game_id, week)].add(play)
+                    if receiver in players_by_name:
+                        player_receiving_plays[(receiver, team, game_id, week)].add(play)
                 if completion or incompletion or interception:
                     team_stats.pass_attempts += 1
                 if rush:
@@ -329,6 +354,9 @@ def build_cfb_projections_from_file(
             } - {""}
             for normalized in identities & players_by_name.keys():
                 stats = games[(normalized, team, opponent, game_id, week)]
+                yards_to_goal = _number(row.get("yards_to_goal"), default=100)
+                down = int(_number(row.get("down")))
+                distance = _number(row.get("distance"))
                 if normalized == completion:
                     stats.passing_attempts += 1
                     stats.passing_yards += _number(row.get("completion_yds"))
@@ -344,6 +372,14 @@ def build_cfb_projections_from_file(
                 if normalized == rush:
                     stats.rushing_attempts += 1
                     stats.rushing_yards += _number(row.get("rush_yds"))
+                    if yards_to_goal <= 20:
+                        stats.red_zone_opportunities += 1
+                    if yards_to_goal <= 5:
+                        stats.goal_line_opportunities += 1
+                    if down == 3:
+                        stats.third_down_opportunities += 1
+                    if down >= 2 and distance >= 7:
+                        stats.passing_down_opportunities += 1
                     if touchdown == rush:
                         stats.rushing_touchdowns += 1
                 if normalized == reception:
@@ -353,13 +389,24 @@ def build_cfb_projections_from_file(
                         stats.receiving_touchdowns += 1
                 if normalized == target:
                     stats.targets += 1
+                    if yards_to_goal <= 20:
+                        stats.red_zone_opportunities += 1
+                    if yards_to_goal <= 5:
+                        stats.goal_line_opportunities += 1
+                    if down == 3:
+                        stats.third_down_opportunities += 1
+                    if down >= 2 and distance >= 7:
+                        stats.passing_down_opportunities += 1
 
     team_names = {
         abbreviation: votes.most_common(1)[0][0]
         for abbreviation, votes in team_votes.items()
         if votes
     }
-    game_points: dict[str, list[tuple[int, float, float, float]]] = defaultdict(list)
+    game_points: dict[
+        str, list[tuple[int, float, float, float, float]]
+    ] = defaultdict(list)
+    role_shares: dict[str, dict[int, float]] = defaultdict(dict)
     defense_points: dict[tuple[str, Position], list[float]] = defaultdict(list)
     scoring = cfb_scoring_for(slate.platform)
     for player in available:
@@ -395,8 +442,26 @@ def build_cfb_projections_from_file(
             else:
                 denominator = team_stats.targets
             opportunity_share = opportunity / denominator if denominator > 0 else 0.0
+            if team == expected_team:
+                if player.primary_position == Position.RB and team_stats.rush_attempts > 0:
+                    role_shares[player.platform_id][week] = min(
+                        1.0, stats.rushing_attempts / team_stats.rush_attempts
+                    )
+                elif player.primary_position in {Position.WR, Position.TE}:
+                    team_targets = team_receiving_plays.get((team, game_id, week))
+                    if team_targets:
+                        player_targets = player_receiving_plays.get(
+                            (normalized, team, game_id, week), ()
+                        )
+                        role_shares[player.platform_id][week] = len(player_targets) / len(team_targets)
             game_points[player.platform_id].append(
-                (week, points, float(opportunity), opportunity_share)
+                (
+                    week,
+                    points,
+                    float(opportunity),
+                    opportunity_share,
+                    stats.opportunity_quality,
+                )
             )
             defense_points[(opponent, player.primary_position)].append(points)
 
@@ -420,7 +485,7 @@ def build_cfb_projections_from_file(
     position_means = {
         position: statistics.fmean(
             points for player in available if player.primary_position == position
-            for _, points, _, _ in game_points.get(player.platform_id, ())
+            for _, points, _, _, _ in game_points.get(player.platform_id, ())
         )
         for position in {player.primary_position for player in available}
         if any(
@@ -429,6 +494,11 @@ def build_cfb_projections_from_file(
         )
     }
 
+    target_covered_weeks = {(team, week) for team, _, week in team_receiving_plays}
+    rb_covered_weeks = {
+        (team, week) for (team, _, week), stats in team_games.items()
+        if stats.rush_attempts > 0
+    }
     projections = []
     for player in available:
         observed = sorted(game_points.get(player.platform_id, ()), key=lambda item: item[0])
@@ -438,14 +508,15 @@ def build_cfb_projections_from_file(
         # least one current-season touch, target, or pass event.
         if not observed:
             continue
-        observed_weeks = {week for week, _, _, _ in observed}
+        observed_weeks = {week for week, _, _, _, _ in observed}
 
         expected_team = team_names.get(player.team)
         missed_latest_team_week = False
+        role_retention = None
         if expected_team:
             observed_by_week = {
-                week: (points, opportunity, share)
-                for week, points, opportunity, share in observed
+                week: (points, opportunity, share, quality)
+                for week, points, opportunity, share, quality in observed
             }
             active_team_weeks = sorted(
                 week for week in team_weeks.get(expected_team, ())
@@ -462,12 +533,31 @@ def build_cfb_projections_from_file(
             # whether he is the starter; the backup check below still removes
             # a QB who missed the latest game while a teammate played.
             if player.primary_position != Position.QB:
+                coverage = (
+                    rb_covered_weeks if player.primary_position == Position.RB
+                    else target_covered_weeks
+                )
+                shares = role_shares.get(player.platform_id, {})
+                recent_weeks = active_team_weeks[-2:]
+                prior_shares = [
+                    shares[week] for week in active_team_weeks[:-2]
+                    if shares.get(week, 0.0) > 0
+                ]
+                # Missing team totals cannot establish a change in share.
+                if prior_shares and all((expected_team, week) in coverage for week in recent_weeks):
+                    recent_role_share = statistics.fmean(
+                        shares.get(week, 0.0) for week in recent_weeks
+                    )
+                    role_retention = min(1.0, recent_role_share / statistics.fmean(prior_shares))
                 observed = [
                     (
                         week,
                         observed_by_week.get(week, (0.0, 0.0, 0.0))[0],
                         observed_by_week.get(week, (0.0, 0.0, 0.0))[1],
                         observed_by_week.get(week, (0.0, 0.0, 0.0))[2],
+                        observed_by_week.get(
+                            week, (0.0, 0.0, 0.0, 0.0)
+                        )[3],
                     )
                     for week in active_team_weeks
                 ]
@@ -485,7 +575,7 @@ def build_cfb_projections_from_file(
                 and teammate.primary_position == Position.QB
                 and any(
                     week == max(team_weeks.get(expected_team, {observed[-1][0]}))
-                    for week, _, _, _ in game_points.get(
+                    for week, _, _, _, _ in game_points.get(
                         teammate.platform_id, ()
                     )
                 )
@@ -505,6 +595,9 @@ def build_cfb_projections_from_file(
             recent_opportunity = statistics.fmean(item[2] for item in observed[-2:])
             season_share = statistics.fmean(item[3] for item in observed)
             recent_share = statistics.fmean(item[3] for item in observed[-2:])
+            season_quality = statistics.fmean(item[4] for item in observed)
+            recent_quality = statistics.fmean(item[4] for item in observed[-2:])
+            quality_trend_factor = 1.0
             qb_median_cap = None
             # CFB roles move quickly. For skill players, reward a sustained two-game
             # opportunity increase while sharply discounting players who are barely
@@ -516,6 +609,12 @@ def build_cfb_projections_from_file(
                         1.18,
                         max(.82, recent_share / season_share),
                     )
+                if season_quality > 0:
+                    quality_trend_factor = min(
+                        1.12,
+                        max(.84, recent_quality / season_quality),
+                    )
+                    projected *= quality_trend_factor
                 if recent_opportunity < 2:
                     projected *= .72
                 elif recent_opportunity < 4:
@@ -535,6 +634,30 @@ def build_cfb_projections_from_file(
                     qb_median_cap = candidate_qb_cap
                     projected = min(projected, qb_median_cap)
             values = [item[1] for item in observed]
+            recent_values = values[-3:]
+            prior_values = values[:-3]
+            sustained_underperformance = False
+            if len(recent_values) == 3:
+                recent_production = statistics.fmean(recent_values)
+                reference_production = (
+                    statistics.fmean(prior_values)
+                    if prior_values else platform_average
+                )
+                sustained_underperformance = (
+                    reference_production > 0
+                    and recent_production < reference_production * .62
+                    and sum(
+                        value < reference_production * .75
+                        for value in recent_values
+                    ) >= 2
+                )
+                if sustained_underperformance:
+                    # Stable volume can still be a consistently low-value DFS
+                    # role. Make three consecutive failures outweigh an old
+                    # spike until the current production trend recovers.
+                    projected *= max(
+                        .72, recent_production / reference_production
+                    )
             matchup = team_names.get(player.opponent)
             allowed = defense_points.get((matchup, player.primary_position), ())
             position_mean = position_means.get(player.primary_position, 0)
@@ -558,16 +681,28 @@ def build_cfb_projections_from_file(
             # upper-tail outcome. Otherwise an outlier recent average can
             # masquerade as a safe median and leave the optimizer with no
             # meaningful distinction between median and ceiling.
-            historical_p90 = max(0.0, _percentile(values, .90))
+            range_values = values[-5:]
+            historical_p90 = max(0.0, _percentile(range_values, .90))
             if historical_p90 > 0:
-                projected = min(projected, historical_p90 * .95)
+                projected = min(
+                    projected,
+                    historical_p90 * .95 * max(1.0, quality_trend_factor),
+                )
             if qb_median_cap is not None:
                 projected = min(projected, qb_median_cap)
-            p10 = min(projected, max(0.0, _percentile(values, .10)))
-            p25 = min(projected, max(p10, _percentile(values, .25)))
-            p75 = max(projected, _percentile(values, .75))
-            p90 = max(p75, _percentile(values, .90))
+            p10 = min(projected, max(0.0, _percentile(range_values, .10)))
+            p25 = min(projected, max(p10, _percentile(range_values, .25)))
+            p75 = max(projected, _percentile(range_values, .75))
+            p90 = max(p75, _percentile(range_values, .90))
             bust = (sum(value < projected * .6 for value in values) + 1) / (len(values) + 3)
+            if sustained_underperformance:
+                recent_peak = max(recent_values)
+                p75 = min(p75, max(projected, recent_peak * 1.25))
+                p90 = min(
+                    p90,
+                    max(p75, projected * 1.50, recent_peak * 1.50),
+                )
+                bust = max(bust, .55)
             if (
                 player.primary_position in {Position.RB, Position.WR, Position.TE}
                 and recent_opportunity < 4
@@ -602,18 +737,86 @@ def build_cfb_projections_from_file(
             p90=round(p90, 3),
             bust_probability=min(1.0, max(0.0, bust)),
             sample_size=len(observed),
-            opportunity_stability=(
-                max(0.0, 1 - min(
-                    1.0,
-                    statistics.pstdev(item[2] for item in observed)
-                    / statistics.fmean(item[2] for item in observed),
-                ))
-                if observed and statistics.fmean(item[2] for item in observed) > 0
-                else 0.0
-            ),
+            opportunity_stability=role_retention,
             data_age_periods=max(0, target_week - 1 - observed[-1][0]),
         ))
-    return estimate_cfb_ownership(slate, tuple(projections))
+    return estimate_cfb_ownership(
+        slate, apply_cfb_salary_market_prior(slate, tuple(projections))
+    )
+
+
+def apply_cfb_salary_market_prior(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    *,
+    strength: float = .25,
+    maximum_adjustment: float = .12,
+) -> tuple[Projection, ...]:
+    """Apply a bounded, position-relative salary-market correction.
+
+    Across the five saved FanDuel CFB slates, salary was more correlated with
+    final scoring than the archived forecast in every position group. Salary
+    is still only a prior: current opportunity, depth, injury, and news layers
+    remain authoritative, while a disagreement between salary rank and model
+    rank can move the forecast distribution by at most 12 percent.
+    """
+    if not 0 <= strength <= 1:
+        raise ValueError("salary-prior strength must be between 0 and 1")
+    if not 0 <= maximum_adjustment <= .50:
+        raise ValueError("maximum salary adjustment must be between 0 and .50")
+    players = {
+        player.platform_id: player
+        for player in slate.players
+        if player.platform_id and player.salary > 0
+    }
+    projection_by_id = {
+        item.platform_id: item
+        for item in projections
+        if item.platform_id in players and item.projected_points > 0
+    }
+    factors: dict[str, float] = {}
+    for position in {player.primary_position for player in players.values()}:
+        position_ids = {
+            player_id
+            for player_id, player in players.items()
+            if player.primary_position == position
+            and player_id in projection_by_id
+        }
+        if len(position_ids) < 2:
+            continue
+        salary_ranks = _percentile_ranks({
+            player_id: float(players[player_id].salary)
+            for player_id in position_ids
+        })
+        projection_ranks = _percentile_ranks({
+            player_id: projection_by_id[player_id].projected_points
+            for player_id in position_ids
+        })
+        for player_id in position_ids:
+            adjustment = strength * (
+                salary_ranks[player_id] - projection_ranks[player_id]
+            )
+            factors[player_id] = 1 + min(
+                maximum_adjustment, max(-maximum_adjustment, adjustment)
+            )
+
+    def adjusted(value: float | None, factor: float) -> float | None:
+        return None if value is None else round(max(0.0, value * factor), 3)
+
+    return tuple(
+        replace(
+            item,
+            projected_points=adjusted(item.projected_points, factors[item.platform_id]),
+            floor=adjusted(item.floor, factors[item.platform_id]),
+            ceiling=adjusted(item.ceiling, factors[item.platform_id]),
+            p10=adjusted(item.p10, factors[item.platform_id]),
+            p25=adjusted(item.p25, factors[item.platform_id]),
+            p75=adjusted(item.p75, factors[item.platform_id]),
+            p90=adjusted(item.p90, factors[item.platform_id]),
+        )
+        if item.platform_id in factors else item
+        for item in projections
+    )
 
 
 def cfb_projection_input_snapshot(

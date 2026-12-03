@@ -160,6 +160,81 @@ class HistoricalRangeTests(unittest.TestCase):
             self.assertLess(result.opportunity_stability, .30)
             self.assertEqual(result.data_age_periods, 0)
 
+    def test_team_share_decline_reduces_opportunity_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            players = root / "players.csv"
+            teams = root / "teams.csv"
+            games = root / "games.csv"
+            players.write_text(
+                "season,week,season_type,player_display_name,team,position,targets,target_share,receptions,receiving_yards\n"
+                "2026,1,REG,Stable Volume WR,AAA,WR,6,.30,4,55\n"
+                "2026,2,REG,Stable Volume WR,AAA,WR,6,.30,4,52\n"
+                "2026,3,REG,Stable Volume WR,AAA,WR,6,.15,4,48\n"
+                "2026,4,REG,Stable Volume WR,AAA,WR,6,.15,3,42\n",
+                encoding="utf-8",
+            )
+            teams.write_text(
+                "season,week,season_type,game_id,team\n",
+                encoding="utf-8",
+            )
+            games.write_text(
+                "game_id,home_team,away_team,home_score,away_score\n",
+                encoding="utf-8",
+            )
+            player = Player(
+                "wr", "Stable Volume WR", Position.WR,
+                (Position.WR, Position.FLEX), 5000, "AAA", "BBB", "AAA@BBB",
+            )
+            slate = Slate(
+                Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test.csv"
+            )
+
+            result = add_historical_ranges(
+                slate,
+                (Projection(player.name, player.team, 10, platform_id="wr"),),
+                (players,), (teams,), games, 2026, 5,
+            )[0]
+
+            self.assertAlmostEqual(result.opportunity_stability, .50)
+
+    def test_stable_team_share_avoids_false_low_volume_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            players = root / "players.csv"
+            teams = root / "teams.csv"
+            games = root / "games.csv"
+            players.write_text(
+                "season,week,season_type,player_display_name,team,position,targets,target_share,receptions,receiving_yards\n"
+                "2026,1,REG,Pace Neutral WR,AAA,WR,8,.25,5,65\n"
+                "2026,2,REG,Pace Neutral WR,AAA,WR,8,.25,5,64\n"
+                "2026,3,REG,Pace Neutral WR,AAA,WR,4,.25,3,38\n"
+                "2026,4,REG,Pace Neutral WR,AAA,WR,4,.25,3,40\n",
+                encoding="utf-8",
+            )
+            teams.write_text(
+                "season,week,season_type,game_id,team\n", encoding="utf-8"
+            )
+            games.write_text(
+                "game_id,home_team,away_team,home_score,away_score\n",
+                encoding="utf-8",
+            )
+            player = Player(
+                "wr", "Pace Neutral WR", Position.WR,
+                (Position.WR, Position.FLEX), 5000, "AAA", "BBB", "AAA@BBB",
+            )
+            slate = Slate(
+                Platform.DRAFTKINGS, ContestFormat.CLASSIC, (player,), "test.csv"
+            )
+
+            result = add_historical_ranges(
+                slate,
+                (Projection(player.name, player.team, 10, platform_id="wr"),),
+                (players,), (teams,), games, 2026, 5,
+            )[0]
+
+            self.assertEqual(result.opportunity_stability, 1.0)
+
     def test_marks_first_game_back_after_multi_game_absence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

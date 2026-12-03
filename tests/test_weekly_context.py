@@ -16,6 +16,7 @@ from dfs_optimizer.services.weekly_context import (
     build_weekly_context,
     import_coach_signals,
     infer_high_confidence_news_signals,
+    infer_roster_competition_signals,
     load_practice_trajectories,
     supports_showdown_special_teams_scenario,
     TeamWeeklyContext,
@@ -210,6 +211,70 @@ class WeeklyContextTests(unittest.TestCase):
         self.assertEqual(
             infer_high_confidence_news_signals((ambiguous, third_party)), ()
         )
+
+    def test_recent_acquisition_creates_bounded_incumbent_competition_signal(self) -> None:
+        slate = Slate(
+            Platform.DRAFTKINGS,
+            ContestFormat.CLASSIC,
+            (
+                Player("new", "New Receiver", Position.WR, (Position.WR,),
+                       4700, "SEA", "MIA", "SEA@MIA"),
+                Player("inc", "Incumbent Receiver", Position.WR, (Position.WR,),
+                       4400, "SEA", "MIA", "SEA@MIA"),
+                Player("star", "Star Receiver", Position.WR, (Position.WR,),
+                       9000, "SEA", "MIA", "SEA@MIA"),
+            ),
+            "salaries.csv",
+        )
+        candidate = NFLNewsCandidate(
+            team="SEA",
+            title="What will New Receiver's workload be in his Seahawks debut?",
+            source="Sports Illustrated",
+            url="https://example.com/new-receiver",
+            published_at="2026-11-15T10:00:00+00:00",
+            matched_players=("New Receiver",),
+            topics=("role",),
+        )
+
+        signals = infer_roster_competition_signals(
+            slate,
+            (candidate,),
+            (
+                PlayerContext("new", 1, None, None, True),
+                PlayerContext("inc", 1, None, None, True),
+                PlayerContext("star", 1, None, None, True),
+            ),
+        )
+
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0].player, "Incumbent Receiver")
+        self.assertEqual(signals[0].signal, "competition")
+
+    def test_trade_rumor_headline_does_not_create_competition_signal(self) -> None:
+        slate = Slate(
+            Platform.DRAFTKINGS,
+            ContestFormat.CLASSIC,
+            (
+                Player("one", "Featured Back", Position.RB, (Position.RB,),
+                       6500, "SEA", "MIA", "SEA@MIA"),
+                Player("two", "Reserve Back", Position.RB, (Position.RB,),
+                       4500, "SEA", "MIA", "SEA@MIA"),
+            ),
+            "salaries.csv",
+        )
+        candidate = NFLNewsCandidate(
+            team="SEA",
+            title="A trade pitch that could reshape the Seahawks backfield",
+            source="Sports Illustrated",
+            url="https://example.com/trade-pitch",
+            published_at="2026-11-15T10:00:00+00:00",
+            matched_players=("Reserve Back",),
+            topics=("role",),
+        )
+
+        signals = infer_roster_competition_signals(slate, (candidate,))
+
+        self.assertEqual(signals, ())
 
     def test_manual_role_report_overrides_automatic_news(self) -> None:
         manual = PlayerContext(

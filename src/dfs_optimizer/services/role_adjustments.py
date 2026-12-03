@@ -2,9 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from dfs_optimizer.models import Player, Position, Projection, Slate, Sport
+from dfs_optimizer.models import ContestFormat, Player, Position, Projection, Slate, Sport
+from dfs_optimizer.projections.historical_ranges import RETURNING_RECEIVER_COMPETITION
 
 from .player_context import PlayerContext
+
+
+ROLE_ADJUSTMENT_MODEL_VERSION = "current-role-v3"
+# Versioned symbol intentionally changes when a running Streamlit process must
+# reload this dependency instead of retaining the previous implementation.
+ROLE_ADJUSTMENT_MODEL_VERSION_V3 = ROLE_ADJUSTMENT_MODEL_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +72,10 @@ def apply_current_role_adjustments(
     }
     player_by_id = {item.platform_id: item for item in slate.players}
     unavailable = {"IR", "O", "OUT", "INACTIVE", "INJURED RESERVE"}
+    # Only a current-game absence creates new weekly opportunity. Long-term IR
+    # production is already reflected in teammates' recent samples; promoting
+    # them again every week would double-count a stale vacancy.
+    skill_vacancy_statuses = {"O", "OUT", "INACTIVE"}
     healthy_leaders: set[tuple[str, Position]] = set()
     unavailable_qb1_by_team: dict[str, tuple[Player, Projection | None]] = {}
     active_qb1_by_team: dict[str, Player] = {}
@@ -85,26 +96,36 @@ def apply_current_role_adjustments(
     # Current depth feeds often reorder the chart after an injury. In that
     # state the replacement is already labelled QB1 and the unavailable former
     # starter QB2, so depth order by itself loses the fact that this is a
-    # replacement start. A higher-salaried unavailable quarterback is a strong
-    # slate-specific signal of the displaced starter and remains available even
-    # when OUT players were removed from the projection set.
+    # replacement start. Salary order can also reverse when an injured starter
+    # gets a minimum salary. In that case require an explicitly active QB1
+    # and a materially stronger platform scoring history for the unavailable QB.
     for player in slate.players:
         if player.primary_position != Position.QB:
             continue
         context = context_by_id.get(player.platform_id)
-        if context is None:
-            continue
-        status = (context.injury_status or player.status or "").strip().upper()
-        if context.active is not False and status not in unavailable:
+        status = ((context.injury_status if context else None) or player.status or "").strip().upper()
+        if status not in unavailable and (context is None or context.active is not False):
             continue
         active_qb1 = active_qb1_by_team.get(player.team)
-        displaced_starter = context.depth_chart_position == 1 or (
-            active_qb1 is not None and player.salary > active_qb1.salary
+        displaced_starter = (
+            context is not None and (
+                context.depth_chart_position == 1
+                or (active_qb1 is not None and player.salary > active_qb1.salary)
+            )
+        ) or (
+            active_qb1 is not None
+            and context_by_id[active_qb1.platform_id].active is True
+            and status in unavailable
+            and (player.platform_average or 0) >= max(
+                12.0, 1.25 * (active_qb1.platform_average or 0)
+            )
         )
         if displaced_starter:
-            unavailable_qb1_by_team[player.team] = (
-                player, projection_by_id.get(player.platform_id)
-            )
+            existing = unavailable_qb1_by_team.get(player.team)
+            if existing is None or (player.platform_average or 0) > (existing[0].platform_average or 0):
+                unavailable_qb1_by_team[player.team] = (
+                    player, projection_by_id.get(player.platform_id)
+                )
 
     replacement_qb_ids: set[str] = set()
     for team, (unavailable_qb, _) in unavailable_qb1_by_team.items():
@@ -148,7 +169,7 @@ def apply_current_role_adjustments(
         )
         if (
             player.primary_position in {Position.RB, Position.WR, Position.TE}
-            and (status or "").strip().upper() in unavailable
+            and (status or "").strip().upper() in skill_vacancy_statuses
         ):
             unavailable_skills.setdefault(
                 (player.team, player.primary_position), []
@@ -159,6 +180,9 @@ def apply_current_role_adjustments(
         Position.TE: 3.0,
     }
     for (team, position), unavailable_players in unavailable_skills.items():
+        comparable_vacancy_average = max(
+            (player.platform_average or 0) for player in unavailable_players
+        )
         candidates = []
         for player in slate.players:
             context = context_by_id.get(player.platform_id)
@@ -172,13 +196,23 @@ def apply_current_role_adjustments(
                 player.team == team
                 and player.primary_position == position
                 and context is not None
-                and (context.depth_chart_position or 1) > 1
                 and context.active is not False
                 and (status or "").strip().upper() not in unavailable
                 and not expected_role
                 and (player.platform_average or 0)
                 >= minimum_platform_average[position]
+                # A reserve can inherit work from a comparable or stronger
+                # inactive teammate. Do not award a vacancy boost to an
+                # already-established star merely because a lower-volume
+                # teammate is unavailable; that double-counts his existing
+                # role instead of identifying newly available opportunity.
+                and (player.platform_average or 0)
+                <= comparable_vacancy_average * 1.25
                 and player.platform_id in projection_by_id
+                and not any(
+                    reason.startswith(RETURNING_RECEIVER_COMPETITION)
+                    for reason in projection_by_id[player.platform_id].confidence_reasons
+                )
                 and any(
                     (unavailable_player.platform_average or 0)
                     >= minimum_platform_average[position]
@@ -206,6 +240,7 @@ def apply_current_role_adjustments(
                 "normal": 1.0,
                 "committee": .85,
                 "limited": .60,
+                "competition": .93,
             }
             factor = role_factors[expected_role]
             note = f": {context.role_note}" if context.role_note else ""
@@ -283,15 +318,24 @@ def apply_current_role_adjustments(
             starter_ceiling = starter.ceiling if starter is not None else None
             starter_p75 = starter.p75 if starter is not None else None
             starter_p90 = starter.p90 if starter is not None else None
+            p75 = promoted(projection.p75, starter_p75)
+            if p75 is not None:
+                p75 = max(target, p75)
+            p90 = promoted(projection.p90, starter_p90)
+            if p90 is not None:
+                p90 = max(p75 if p75 is not None else target, p90)
+            ceiling = promoted(projection.ceiling, starter_ceiling)
+            if ceiling is not None:
+                ceiling = max(target, ceiling)
             updated = replace(
                 projection,
                 projected_points=target,
                 floor=(projection.floor * factor if projection.floor is not None else None),
-                ceiling=promoted(projection.ceiling, starter_ceiling),
+                ceiling=ceiling,
                 p10=(projection.p10 * factor if projection.p10 is not None else None),
                 p25=(projection.p25 * factor if projection.p25 is not None else None),
-                p75=promoted(projection.p75, starter_p75),
-                p90=promoted(projection.p90, starter_p90),
+                p75=p75,
+                p90=p90,
                 bust_probability=bust,
             )
             adjusted.append(updated)
@@ -312,14 +356,41 @@ def apply_current_role_adjustments(
             continue
         if projection.platform_id in replacement_skill_ids:
             player = player_by_id[projection.platform_id]
-            promoted_baseline = max(
-                projection.projected_points,
-                player.platform_average or 0,
+            current_depth = (
+                context_by_id[player.platform_id].depth_chart_position or 1
             )
-            target = min(
-                promoted_baseline * 1.10,
-                projection.projected_points * 1.35,
-            )
+            if current_depth == 1:
+                # Some feeds reorder the replacement to RB1/WR1 after the
+                # starter is ruled out. That is stronger evidence than an
+                # ordinary reserve promotion and must not make the opportunity
+                # disappear from this branch.
+                unavailable_average = max(
+                    (item.platform_average or 0)
+                    for item in unavailable_skills[
+                        (player.team, player.primary_position)
+                    ]
+                )
+                inherited_share = (
+                    .55 if player.primary_position == Position.RB else .45
+                )
+                promoted_baseline = max(
+                    projection.projected_points,
+                    player.platform_average or 0,
+                    unavailable_average * inherited_share,
+                )
+                target = min(
+                    promoted_baseline * 1.05,
+                    projection.projected_points * 2.25,
+                )
+            else:
+                promoted_baseline = max(
+                    projection.projected_points,
+                    player.platform_average or 0,
+                )
+                target = min(
+                    promoted_baseline * 1.10,
+                    projection.projected_points * 1.35,
+                )
             factor = target / projection.projected_points
             scale = lambda value: value * factor if value is not None else None
             # Historical ranges describe the player's old role. A newly
@@ -510,6 +581,86 @@ def apply_current_role_adjustments(
     return tuple(guarded), tuple(audit)
 
 
+def preserve_showdown_rb1_ceiling(
+    slate: Slate,
+    projections: tuple[Projection, ...],
+    contexts: tuple[PlayerContext, ...],
+) -> tuple[tuple[Projection, ...], tuple[RoleAdjustment, ...]]:
+    """Keep a market-confirmed RB1 in the multiplier candidate set.
+
+    This is deliberately an upper-tail safeguard, not a workload promotion.
+    A nominal RB1 can still lead a committee and retain the same conservative
+    median. When the player is active, has two current prop markets, and is not
+    explicitly limited, preserve a plausible touchdown-driven Showdown ceiling.
+    """
+    if (
+        slate.sport != Sport.NFL
+        or slate.contest_format != ContestFormat.SINGLE_GAME
+        or not contexts
+    ):
+        return projections, ()
+    players = {player.platform_id: player for player in slate.players}
+    context_by_id = {item.platform_id: item for item in contexts}
+    unavailable = {"IR", "O", "OUT", "INACTIVE", "INJURED RESERVE"}
+    output = []
+    audit = []
+    for projection in projections:
+        player = players.get(projection.platform_id or "")
+        context = context_by_id.get(projection.platform_id or "")
+        if player is None or context is None:
+            output.append(projection)
+            continue
+        status = (context.injury_status or player.status or "").strip().upper()
+        expected_role = (context.expected_role or "").strip().casefold()
+        eligible = (
+            player.primary_position == Position.RB
+            and context.depth_chart_position == 1
+            and context.active is not False
+            and status not in unavailable
+            and expected_role != "limited"
+            and (projection.prop_market_count or 0) >= 2
+            and projection.prop_coverage_checked
+            and (player.platform_average or 0) >= 5
+            and projection.projected_points > 0
+        )
+        current_ceiling = projection.ceiling or projection.projected_points
+        if not eligible or current_ceiling >= 18:
+            output.append(projection)
+            continue
+        guarded_ceiling = max(
+            18.0,
+            min(
+                (player.platform_average or 0) * 2.25,
+                projection.projected_points * 3.5,
+            ),
+        )
+        guarded_p90 = max(
+            projection.p90 or projection.projected_points,
+            guarded_ceiling * .90,
+        )
+        updated = replace(
+            projection,
+            ceiling=guarded_ceiling,
+            p90=min(guarded_ceiling, guarded_p90),
+        )
+        output.append(updated)
+        audit.append(RoleAdjustment(
+            platform_id=player.platform_id,
+            player=player.name,
+            team=player.team,
+            position=player.primary_position.value,
+            depth_order=1,
+            factor=1.0,
+            original_projection=projection.projected_points,
+            adjusted_projection=projection.projected_points,
+            reason=(
+                "active RB1 with two current prop markets; preserved a "
+                "touchdown-driven Showdown ceiling without raising the median"
+            ),
+        ))
+    return tuple(output), tuple(audit)
+
+
 def _apply_cfb_role_adjustments(
     slate: Slate,
     projections: tuple[Projection, ...],
@@ -534,6 +685,7 @@ def _apply_cfb_role_adjustments(
         "normal": 1.0,
         "committee": .85,
         "limited": .55,
+        "competition": .93,
     }
     for projection in projections:
         player_id = projection.platform_id or ""

@@ -79,6 +79,58 @@ def make_slate(platform: Platform) -> tuple[Slate, ProjectionMatchResult]:
 
 
 class ClassicOptimizerTests(unittest.TestCase):
+    def test_blocks_unsupported_same_team_running_back_pair(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        players = tuple(
+            replace(
+                item,
+                team="AAA",
+                opponent="BBB",
+                game="AAA@BBB",
+            )
+            if item.platform_id in {"rb1", "rb2"} else item
+            for item in slate.players
+        )
+        slate = replace(slate, players=players)
+
+        lineup = optimize_classic_lineup(
+            slate,
+            matches,
+            settings=ClassicOptimizationSettings(
+                avoid_unsupported_same_team_running_backs=True,
+                supported_same_team_running_back_ids=frozenset({"rb1"}),
+            ),
+        )
+
+        selected = {entry.player.platform_id for entry in lineup.entries}
+        self.assertFalse({"rb1", "rb2"}.issubset(selected))
+
+    def test_allows_two_supported_same_team_running_backs(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        players = tuple(
+            replace(
+                item,
+                team="AAA",
+                opponent="BBB",
+                game="AAA@BBB",
+            )
+            if item.platform_id in {"rb1", "rb2"} else item
+            for item in slate.players
+        )
+        slate = replace(slate, players=players)
+
+        lineup = optimize_classic_lineup(
+            slate,
+            matches,
+            settings=ClassicOptimizationSettings(
+                avoid_unsupported_same_team_running_backs=True,
+                supported_same_team_running_back_ids=frozenset({"rb1", "rb2"}),
+            ),
+        )
+
+        selected = {entry.player.platform_id for entry in lineup.entries}
+        self.assertTrue({"rb1", "rb2"}.issubset(selected))
+
     def test_secondary_role_cluster_requires_elite_simulated_upside(self) -> None:
         self.assertFalse(_secondary_role_lineup_allowed(2, 170.6, 181.0, 1, .95))
         self.assertTrue(_secondary_role_lineup_allowed(2, 172.0, 181.0, 1, .95))
@@ -176,6 +228,33 @@ class ClassicOptimizerTests(unittest.TestCase):
 
         selected_ids = {entry.player.platform_id for entry in lineup.entries}
         self.assertLessEqual(len(selected_ids & fragile_ids), 1)
+
+    def test_rejects_fragile_player_without_meaningful_ceiling(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        matches = ProjectionMatchResult(
+            {
+                player_id: replace(
+                    projection,
+                    ceiling=5 if player_id == "wr1" else 30,
+                )
+                for player_id, projection in matches.by_player_id.items()
+            },
+            (),
+            (),
+        )
+
+        lineup = optimize_classic_lineup(
+            slate,
+            matches,
+            settings=ClassicOptimizationSettings(
+                fragile_player_ids=frozenset({"wr1"}),
+                minimum_fragile_player_ceiling=8,
+            ),
+        )
+
+        self.assertNotIn(
+            "wr1", {entry.player.platform_id for entry in lineup.entries}
+        )
 
     def test_can_exclude_severe_bust_players_from_balanced_build(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
@@ -511,6 +590,32 @@ class ClassicOptimizerTests(unittest.TestCase):
             and entry.player.primary_position in {Position.WR, Position.TE}
         ]
         self.assertGreaterEqual(len(pass_catchers), 2)
+
+    def test_can_require_one_stack_across_two_cfb_quarterbacks(self) -> None:
+        slate, matches = make_slate(Platform.FANDUEL)
+        slate = replace(slate, sport=Sport.CFB)
+        settings = ClassicOptimizationSettings(
+            minimum_quarterbacks=2,
+            qb_stack_size=1,
+            stack_each_quarterback=False,
+        )
+
+        lineup = optimize_classic_lineup(slate, matches, settings=settings)
+        quarterbacks = [
+            entry.player for entry in lineup.entries
+            if entry.player.primary_position == Position.QB
+        ]
+        stacked_quarterbacks = [
+            quarterback for quarterback in quarterbacks
+            if any(
+                entry.player.team == quarterback.team
+                and entry.player.primary_position in {Position.WR, Position.TE}
+                for entry in lineup.entries
+            )
+        ]
+
+        self.assertEqual(len(quarterbacks), 2)
+        self.assertGreaterEqual(len(stacked_quarterbacks), 1)
 
     def test_generates_lineups_with_minimum_uniqueness(self) -> None:
         slate, matches = make_slate(Platform.DRAFTKINGS)
@@ -864,6 +969,76 @@ class ClassicOptimizerTests(unittest.TestCase):
 
         ids = {entry.player.platform_id for entry in lineup.entries}
         self.assertIn("qb2", ids)
+
+    def test_can_limit_low_owned_players(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        low_owned_ids = {"qb1", "rb1", "rb2", "wr1"}
+        ownership_matches = replace(
+            matches,
+            by_player_id={
+                player_id: replace(
+                    projection,
+                    projected_ownership=(
+                        2 if player_id in low_owned_ids else 15
+                    ),
+                )
+                for player_id, projection in matches.by_player_id.items()
+            },
+        )
+
+        lineup = optimize_classic_lineup(
+            slate,
+            ownership_matches,
+            settings=ClassicOptimizationSettings(
+                low_owned_threshold=5,
+                maximum_low_owned_players=2,
+            ),
+        )
+
+        selected_low_owned = sum(
+            entry.player.platform_id in low_owned_ids for entry in lineup.entries
+        )
+        self.assertLessEqual(selected_low_owned, 2)
+
+    def test_can_require_minimum_average_projected_ownership(self) -> None:
+        slate, matches = make_slate(Platform.DRAFTKINGS)
+        ownership_matches = replace(
+            matches,
+            by_player_id={
+                player_id: replace(
+                    projection,
+                    projected_ownership=(
+                        3 if player_id in {"qb1", "rb1", "wr1"} else 20
+                    ),
+                )
+                for player_id, projection in matches.by_player_id.items()
+            },
+        )
+
+        lineup = optimize_classic_lineup(
+            slate,
+            ownership_matches,
+            settings=ClassicOptimizationSettings(
+                minimum_average_projected_ownership=16,
+            ),
+        )
+
+        average_ownership = sum(
+            entry.projection.projected_ownership or 0 for entry in lineup.entries
+        ) / len(lineup.entries)
+        self.assertGreaterEqual(average_ownership, 16)
+
+    def test_rejects_invalid_ownership_guard_settings(self) -> None:
+        with self.assertRaisesRegex(ValueError, "low_owned_threshold"):
+            ClassicOptimizationSettings(low_owned_threshold=-1)
+        with self.assertRaisesRegex(ValueError, "maximum_low_owned_players"):
+            ClassicOptimizationSettings(maximum_low_owned_players=-1)
+        with self.assertRaisesRegex(
+            ValueError, "minimum_average_projected_ownership"
+        ):
+            ClassicOptimizationSettings(
+                minimum_average_projected_ownership=-1
+            )
 
 
 if __name__ == "__main__":
